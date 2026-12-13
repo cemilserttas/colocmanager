@@ -63,22 +63,13 @@ let localBroadcasts: SystemBroadcast[] = [
 export const adminService = {
   /**
    * Checks whether the current user holds Platform Super-Administrator privileges.
-   * Recognizes users with isSuperAdmin=true or matching configured primary administrative patterns.
+   * Recognizes only users with isSuperAdmin=true or exact designated primary admin emails.
    */
   isSuperAdmin(user: User | null): boolean {
     if (!user) return false;
     if (user.isSuperAdmin === true) return true;
     const email = (user.email || '').toLowerCase().trim();
-    // Primary SuperAdmin and accounts designated as admin
-    if (
-      email === 'cemmil2000@gmail.com' ||
-      email === 'admin@colocmanager.app' ||
-      email.startsWith('admin@') ||
-      email.includes('superadmin')
-    ) {
-      return true;
-    }
-    return false;
+    return email === 'cemmil2000@gmail.com' || email === 'admin@colocmanager.app';
   },
 
   /**
@@ -577,13 +568,17 @@ export const adminService = {
         if (secondaryApp) {
           await deleteApp(secondaryApp).catch(() => {});
         }
-        let msg = authErr.message || "Erreur lors de la création de l'accès.";
+        let msg = "Erreur lors de la création de l'accès.";
         if (authErr.code === 'auth/email-already-in-use') {
           msg = 'Cette adresse e-mail est déjà utilisée par un autre compte.';
         } else if (authErr.code === 'auth/weak-password') {
           msg = 'Le mot de passe doit comporter au moins 6 caractères.';
         } else if (authErr.code === 'auth/invalid-email') {
           msg = "Format d'adresse e-mail invalide.";
+        } else if (authErr.code === 'auth/network-request-failed') {
+          msg = 'Erreur de connexion. Vérifiez votre accès internet.';
+        } else if (authErr.code === 'auth/too-many-requests') {
+          msg = 'Trop de tentatives. Veuillez réessayer dans quelques instants.';
         }
         throw new Error(msg);
       }

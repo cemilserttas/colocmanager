@@ -36,7 +36,11 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web",
-    "build": "expo export -p web"
+    "build": "expo export -p web",
+    "typecheck": "tsc --noEmit",
+    "test:notifications": "node tests/notifications.test.js",
+    "test:pwa": "node tests/pwa.test.js",
+    "test": "node tests/notifications.test.js && node tests/pwa.test.js"
   },
   "private": true
 }

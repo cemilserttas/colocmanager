@@ -6,20 +6,37 @@ service cloud.firestore {
     function isSuperAdmin() {
       return request.auth != null && (
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isSuperAdmin == true) ||
-        request.auth.token.email == 'cemmil2000@gmail.com' ||
-        request.auth.token.email.matches('.*admin.*')
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isSuperAdmin', false) == true) ||
+        ('email' in request.auth.token && request.auth.token.email == 'cemmil2000@gmail.com')
       );
     }
 
     // ==========================================
     // USERS
-    // Users can read/write their own document; SuperAdmins can manage all
+    // Users can read/update their own document (excluding privilege/status fields);
+    // Roommates in the same group can read each other's profile (push tokens, prefs, language);
+    // SuperAdmins can list and manage all users.
     // ==========================================
     match /users/{userId} {
-      allow read: if request.auth != null;
-      allow create: if request.auth != null;
-      allow update: if request.auth != null && (request.auth.uid == userId || isSuperAdmin());
+      allow get: if request.auth != null && (
+        request.auth.uid == userId ||
+        isSuperAdmin() ||
+        (resource != null &&
+         'groupId' in resource.data &&
+         isMemberOfGroup(resource.data.groupId))
+      );
+      allow list: if request.auth != null && isSuperAdmin();
+      allow create: if request.auth != null && (
+        isSuperAdmin() ||
+        (request.auth.uid == userId &&
+         request.resource.data.get('isSuperAdmin', false) == false &&
+         request.resource.data.get('status', 'active') != 'suspended')
+      );
+      allow update: if request.auth != null && (
+        isSuperAdmin() ||
+        (request.auth.uid == userId &&
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isSuperAdmin', 'status', 'suspendedReason', 'suspendedAt']))
+      );
       allow delete: if request.auth != null && isSuperAdmin();
     }
 
@@ -72,8 +89,8 @@ service cloud.firestore {
 
       // Purchase history subcollection
       match /history/{recordId} {
-        allow read: if request.auth != null;
-        allow create: if request.auth != null;
+        allow read: if request.auth != null && (isMemberOfProductGroup(productId) || isSuperAdmin());
+        allow create: if request.auth != null && (isMemberOfProductGroup(productId) || isSuperAdmin());
         allow update, delete: if false;
       }
     }
@@ -89,8 +106,8 @@ service cloud.firestore {
 
       // Cleaning history subcollection
       match /history/{recordId} {
-        allow read: if request.auth != null;
-        allow create: if request.auth != null;
+        allow read: if request.auth != null && (isMemberOfTaskGroup(taskId) || isSuperAdmin());
+        allow create: if request.auth != null && (isMemberOfTaskGroup(taskId) || isSuperAdmin());
         allow update, delete: if false;
       }
     }
@@ -99,13 +116,17 @@ service cloud.firestore {
     // NOTIFICATIONS
     // ==========================================
     match /notifications/{notifId} {
-      allow read: if request.auth != null && 
+      allow read: if request.auth != null &&
         resource.data.recipientUid == request.auth.uid;
-      allow create: if request.auth != null;
-      allow update: if request.auth != null && 
+      allow create: if request.auth != null &&
+        'recipientUid' in request.resource.data &&
+        request.resource.data.recipientUid is string &&
+        request.resource.data.recipientUid.size() > 0;
+      allow update: if request.auth != null &&
         resource.data.recipientUid == request.auth.uid &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']);
-      allow delete: if false;
+      allow delete: if request.auth != null &&
+        (resource.data.recipientUid == request.auth.uid || isSuperAdmin());
     }
 
     // ==========================================
@@ -125,32 +146,26 @@ service cloud.firestore {
     // ==========================================
 
     function isMemberOfGroup(groupId) {
-      return exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
+      return groupId is string &&
+        groupId.size() > 0 &&
+        exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
     }
 
     function isAdminOfGroup(groupId) {
-      return get(/databases/$(database)/documents/groups/$(groupId)).data.adminUid == request.auth.uid;
+      return groupId is string &&
+        groupId.size() > 0 &&
+        exists(/databases/$(database)/documents/groups/$(groupId)) &&
+        get(/databases/$(database)/documents/groups/$(groupId)).data.adminUid == request.auth.uid;
     }
 
     function isMemberOfProductGroup(productId) {
-      let product = get(/databases/$(database)/documents/products/$(productId));
-      return isMemberOfGroup(product.data.groupId);
-    }
-
-    function isAdminOfProductGroup(productResource) {
-      return isAdminOfGroup(productResource.data.groupId);
-    }
-
-    function isCurrentBuyerOfProduct(productId) {
-      let product = get(/databases/$(database)/documents/products/$(productId));
-      let currentIndex = product.data.currentTurnIndex;
-      let rotationOrder = product.data.rotationOrder;
-      return rotationOrder[currentIndex % rotationOrder.size()] == request.auth.uid;
+      return exists(/databases/$(database)/documents/products/$(productId)) &&
+        isMemberOfGroup(get(/databases/$(database)/documents/products/$(productId)).data.get('groupId', ''));
     }
 
     function isMemberOfTaskGroup(taskId) {
-      let task = get(/databases/$(database)/documents/cleaningTasks/$(taskId));
-      return isMemberOfGroup(task.data.groupId);
+      return exists(/databases/$(database)/documents/cleaningTasks/$(taskId)) &&
+        isMemberOfGroup(get(/databases/$(database)/documents/cleaningTasks/$(taskId)).data.get('groupId', ''));
     }
   }
 }

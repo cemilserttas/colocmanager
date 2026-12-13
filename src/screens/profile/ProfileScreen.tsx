@@ -58,10 +58,12 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
     shoppingReminders,
     cleaningReminders,
     adminUpdates,
+    groupUpdates,
     setNotificationsEnabled,
     setShoppingReminders,
     setCleaningReminders,
     setAdminUpdates,
+    setGroupUpdates,
   } = useNotificationPreferences();
 
   // Edit profile dialog
@@ -84,6 +86,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const [snackbarVisible, setSnackbarVisible] = useState(false);
   const [pwaGuideVisible, setPwaGuideVisible] = useState(false);
+  const [testingClosedPush, setTestingClosedPush] = useState(false);
 
   const isWebStandalone =
     Platform.OS === 'web' &&
@@ -118,13 +121,17 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
         notificationService.registerWebPushSubscription(user.uid).catch(() => {});
       }
 
+      const enabledTitle = erasmusMode
+        ? 'ColocManager notifications enabled!'
+        : 'Notifications ColocManager activées !';
+      const enabledBody = erasmusMode
+        ? "You will receive a direct reminder when it's your turn to buy or clean!"
+        : "Tu recevras un rappel direct quand c'est ton tour d'acheter ou de nettoyer !";
+
       // 1. Web / PWA Notification
       if (Platform.OS === 'web') {
         try {
-          await notificationService.showSystemNotification(
-            '🔔 Notifications ColocManager activées !',
-            "Tu recevras un rappel direct quand c'est ton tour d'acheter ou de nettoyer !"
-          );
+          await notificationService.showSystemNotification(enabledTitle, enabledBody);
         } catch {
           // Ignore
         }
@@ -135,8 +142,8 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
           if (status === 'granted') {
             await Notifications.scheduleNotificationAsync({
               content: {
-                title: '🔔 Notifications ColocManager activées !',
-                body: "Tu recevras un rappel direct quand c'est ton tour d'acheter ou de nettoyer !",
+                title: enabledTitle,
+                body: enabledBody,
                 sound: true,
               },
               trigger: null,
@@ -528,7 +535,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
                       📢 {t('adminAlerts')}
                     </Text>
                     <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                      Nouveaux produits ou tâches ajoutés par l'admin
+                      {erasmusMode
+                        ? 'New products, chores, or admin updates'
+                        : "Nouveaux produits ou tâches ajoutés par l'admin"}
                     </Text>
                   </View>
                   <Switch
@@ -538,6 +547,30 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
                       setAdminUpdates(val);
                     }}
                     thumbColor={adminUpdates ? tokens.warning : '#ccc'}
+                  />
+                </View>
+
+                <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
+
+                {/* Group Updates Sub-toggle */}
+                <View style={styles.settingRow}>
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <Text style={[styles.subSettingTitle, { color: tokens.text }]}>
+                      👥 {erasmusMode ? 'Flatshare updates' : 'Vie de la colocation'}
+                    </Text>
+                    <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
+                      {erasmusMode
+                        ? 'Roommate arrivals and departures'
+                        : 'Arrivées et départs des colocataires'}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={groupUpdates}
+                    onValueChange={(val) => {
+                      soundService.playPopSound();
+                      setGroupUpdates(val);
+                    }}
+                    thumbColor={groupUpdates ? tokens.primary : '#ccc'}
                   />
                 </View>
               </>
@@ -586,25 +619,57 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
 
               {/* Closed-app push notification test */}
               <TouchableOpacity
+                disabled={testingClosedPush}
                 onPress={async () => {
+                  if (testingClosedPush) return;
                   soundService.playPopSound();
-                  setSnackbarMessage("⏳ Programmée dans 5s ! Fermez l'application ou verrouillez votre téléphone MAINTENANT.");
-                  setSnackbarVisible(true);
-                  const ok = await notificationService.testClosedAppWebPush(user?.uid, 5);
-                  if (!ok) {
-                    setSnackbarMessage("Veuillez autoriser les notifications dans votre navigateur pour recevoir les alertes.");
-                    setSnackbarVisible(true);
+                  setTestingClosedPush(true);
+                  try {
+                    const ok = await notificationService.testClosedAppWebPush(
+                      user?.uid,
+                      5,
+                      () => {
+                        setSnackbarMessage(
+                          erasmusMode
+                            ? 'Scheduled in 5s! Close the app or lock your phone NOW.'
+                            : "Programmée dans 5s ! Fermez l'application ou verrouillez votre téléphone MAINTENANT."
+                        );
+                        setSnackbarVisible(true);
+                      }
+                    );
+                    if (!ok) {
+                      const permissionDenied =
+                        typeof window !== 'undefined' &&
+                        'Notification' in window &&
+                        Notification.permission !== 'granted';
+                      setSnackbarMessage(
+                        permissionDenied
+                          ? erasmusMode
+                            ? 'Please allow notifications in your browser to receive alerts.'
+                            : 'Veuillez autoriser les notifications dans votre navigateur pour recevoir les alertes.'
+                          : erasmusMode
+                            ? 'Unable to send the closed-app test notification right now.'
+                            : "Impossible d'envoyer la notification de test pour le moment."
+                      );
+                      setSnackbarVisible(true);
+                    }
+                  } finally {
+                    setTestingClosedPush(false);
                   }
                 }}
-                style={styles.actionListItem}
+                style={[styles.actionListItem, testingClosedPush && { opacity: 0.6 }]}
               >
                 <Text style={{ fontSize: 18, marginRight: 10 }}>⏳</Text>
                 <View style={{ flex: 1, paddingRight: 8 }}>
                   <Text style={[styles.actionListText, { color: tokens.primary, fontWeight: '700' }]}>
-                    Tester avec l'application fermée (dans 5s)
+                    {erasmusMode
+                      ? 'Test with app closed (in 5s)'
+                      : "Tester avec l'application fermée (dans 5s)"}
                   </Text>
                   <Text style={[styles.settingSub, { color: tokens.textSecondary, marginTop: 2, fontSize: 12 }]}>
-                    Appuyez, puis fermez l'app ou verrouillez l'écran pour tester la réception
+                    {erasmusMode
+                      ? 'Tap, then close the app or lock your screen to verify delivery'
+                      : "Appuyez, puis fermez l'app ou verrouillez l'écran pour tester la réception"}
                   </Text>
                 </View>
                 <Text style={{ color: tokens.primary, fontSize: 18 }}>›</Text>
@@ -617,17 +682,26 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
                 onPress={async () => {
                   soundService.playPopSound();
                   await notificationService.showSystemNotification(
-                    'ColocManager 🔔',
-                    'Test réussi : votre téléphone reçoit bien les notifications de la colocation !'
+                    'ColocManager',
+                    erasmusMode
+                      ? 'Test successful: your device receives flatshare notifications!'
+                      : 'Test réussi : votre téléphone reçoit bien les notifications de la colocation !',
+                    { notifId: `test-immediate-${Date.now()}` }
                   );
-                  setSnackbarMessage('Notification système immédiate envoyée !');
+                  setSnackbarMessage(
+                    erasmusMode
+                      ? 'Immediate system notification sent!'
+                      : 'Notification système immédiate envoyée !'
+                  );
                   setSnackbarVisible(true);
                 }}
                 style={styles.actionListItem}
               >
                 <Text style={{ fontSize: 18, marginRight: 10 }}>📲</Text>
                 <Text style={[styles.actionListText, { color: tokens.text, fontWeight: '600' }]}>
-                  Tester une notification immédiate
+                  {erasmusMode
+                    ? 'Test an immediate notification'
+                    : 'Tester une notification immédiate'}
                 </Text>
                 <Text style={{ color: tokens.textSecondary, fontSize: 18 }}>›</Text>
               </TouchableOpacity>

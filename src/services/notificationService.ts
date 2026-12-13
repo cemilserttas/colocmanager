@@ -16,10 +16,96 @@ import {
   orderBy,
   onSnapshot,
 } from 'firebase/firestore';
-import { db } from '../../firebase.config';
-import { AppNotification, NotificationType, Product, CleaningTask } from '../types';
+import { auth, db } from '../../firebase.config';
+import {
+  AppNotification,
+  NotificationPreferences,
+  NotificationType,
+  Product,
+  CleaningTask,
+} from '../types';
 import { isDemoMode, mockStorage } from './mockStorage';
 import { getCurrentAssignee } from '../utils/rotation';
+import { stripLeadingEmojis } from '../utils/stripEmojis';
+import {
+  translateNotificationTitle,
+  translateNotificationBody,
+} from '../utils/notificationTranslation';
+import { useLanguageStore } from '../store/useLanguageStore';
+
+export interface WebPushDispatchResult {
+  delivered: number;
+  failed: number;
+  expiredEndpoints: string[];
+}
+
+/**
+ * Pure helper determining whether a notification is allowed to trigger a push/system alert
+ * according to the recipient's notification preferences.
+ * Shared between foreground listeners (useNotifications) and remote push dispatch (addNotificationToFirestore).
+ */
+export function isNotificationAllowedByPreferences(
+  notif: { type: string; title?: string; body?: string },
+  prefs?: Partial<NotificationPreferences> | null
+): boolean {
+  if (prefs?.notificationsEnabled === false) {
+    return false;
+  }
+
+  const titleLower = (notif.title || '').toLowerCase();
+  const bodyLower = (notif.body || '').toLowerCase();
+
+  const isShopping =
+    notif.type === 'shopping' ||
+    notif.type === 'purchase_turn' ||
+    notif.type === 'product_added' ||
+    (notif.type === 'reminder' &&
+      (titleLower.includes('achat') ||
+        bodyLower.includes('achat') ||
+        bodyLower.includes('acheter') ||
+        bodyLower.includes('course') ||
+        bodyLower.includes('racheter') ||
+        titleLower.includes('restock') ||
+        bodyLower.includes('restock') ||
+        titleLower.includes('shopping') ||
+        bodyLower.includes('buy')));
+
+  const isCleaning =
+    notif.type === 'cleaning' ||
+    notif.type === 'cleaning_turn' ||
+    notif.type === 'cleaning_added' ||
+    (notif.type === 'reminder' &&
+      (titleLower.includes('ménage') ||
+        bodyLower.includes('ménage') ||
+        bodyLower.includes('nettoy') ||
+        titleLower.includes('tâche') ||
+        bodyLower.includes('tâche') ||
+        titleLower.includes('clean') ||
+        bodyLower.includes('clean') ||
+        titleLower.includes('chore') ||
+        bodyLower.includes('chore')));
+
+  const isAdmin = notif.type === 'admin' || notif.type === 'admin_transfer';
+  const isGroup =
+    notif.type === 'group' ||
+    notif.type === 'member_joined' ||
+    notif.type === 'member_left';
+
+  if (isShopping && prefs?.shoppingReminders === false) {
+    return false;
+  }
+  if (isCleaning && prefs?.cleaningReminders === false) {
+    return false;
+  }
+  if (isAdmin && prefs?.adminUpdates === false) {
+    return false;
+  }
+  if (isGroup && prefs?.groupUpdates === false) {
+    return false;
+  }
+
+  return true;
+}
 
 const demoNotificationSubscribers = new Map<string, Set<(notifications: AppNotification[]) => void>>();
 
@@ -162,6 +248,9 @@ export const notificationService = {
    * @param userId - The user's UID
    */
   async registerForPushNotifications(userId: string): Promise<void> {
+    if (isDemoMode() || !userId || auth?.currentUser?.uid !== userId) {
+      return;
+    }
     try {
       const token = await notificationService.getExpoPushToken();
       if (token) {
@@ -248,7 +337,12 @@ export const notificationService = {
         });
       }
 
-      if (subscription && userId) {
+      if (
+        subscription &&
+        userId &&
+        !isDemoMode() &&
+        auth?.currentUser?.uid === userId
+      ) {
         const subJson = subscription.toJSON();
         if (subJson && subJson.endpoint) {
           const userRef = doc(db, 'users', userId);
@@ -284,14 +378,32 @@ export const notificationService = {
     title: string,
     body: string,
     data?: any,
-    delaySeconds?: number
-  ): Promise<void> {
-    if (!subscriptions || subscriptions.length === 0) return;
+    delaySeconds?: number,
+    ownerUid?: string
+  ): Promise<WebPushDispatchResult | null> {
+    if (!subscriptions || subscriptions.length === 0) return null;
+    if (isDemoMode()) return null;
+
+    const currentUser = auth?.currentUser;
+    if (!currentUser) return null;
+
+    let idToken: string | null = null;
     try {
-      await fetch('/api/send-push', {
+      idToken = await currentUser.getIdToken();
+    } catch {
+      return null;
+    }
+    if (!idToken) return null;
+
+    const tag = data?.notifId ? `colocmanager-${data.notifId}` : undefined;
+
+    try {
+      const response = await fetch('/api/send-push', {
         method: 'POST',
+        keepalive: true,
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           subscriptions,
@@ -299,34 +411,133 @@ export const notificationService = {
           body,
           data,
           delaySeconds,
+          ...(tag ? { tag } : {}),
         }),
       });
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const payload = await response.json().catch(() => null);
+      if (!payload || typeof payload !== 'object') {
+        return null;
+      }
+
+      const delivered = typeof payload.delivered === 'number' ? payload.delivered : 0;
+      const failed = typeof payload.failed === 'number' ? payload.failed : 0;
+      const expiredEndpoints: string[] = Array.isArray(payload.expiredEndpoints)
+        ? payload.expiredEndpoints.filter(
+            (ep: unknown): ep is string => typeof ep === 'string' && ep.length > 0
+          )
+        : [];
+
+      if (
+        expiredEndpoints.length > 0 &&
+        ownerUid &&
+        auth?.currentUser?.uid === ownerUid
+      ) {
+        try {
+          const expiredSet = new Set(expiredEndpoints);
+          const userRef = doc(db, 'users', ownerUid);
+          const userSnap = await getDoc(userRef);
+          if (userSnap.exists()) {
+            const existingSubs = userSnap.data()?.webPushSubscriptions;
+            if (Array.isArray(existingSubs)) {
+              const remaining = existingSubs.filter(
+                (s: any) =>
+                  s && typeof s.endpoint === 'string' && !expiredSet.has(s.endpoint)
+              );
+              if (remaining.length !== existingSubs.length) {
+                await updateDoc(userRef, {
+                  webPushSubscriptions: remaining,
+                  updatedAt: new Date().toISOString(),
+                });
+              }
+            }
+          }
+        } catch (cleanupErr) {
+          console.warn(
+            'Error cleaning up expired web push subscriptions (non-fatal):',
+            cleanupErr
+          );
+        }
+      }
+
+      return { delivered, failed, expiredEndpoints };
     } catch (e) {
       console.warn('Error sending web push via /api/send-push:', e);
+      return null;
     }
   },
 
   /**
    * Schedules a Web Push notification to test delivery when the app is completely closed.
    * Gives the user delaySeconds (default 5s) to close the app or lock their phone.
+   * Calls onScheduled immediately once the keepalive request is launched (before the server delay elapses).
    */
-  async testClosedAppWebPush(userId?: string, delaySeconds: number = 5): Promise<boolean> {
+  async testClosedAppWebPush(
+    userId?: string,
+    delaySeconds: number = 5,
+    onScheduled?: () => void
+  ): Promise<boolean> {
     if (Platform.OS !== 'web' || typeof window === 'undefined') {
       return false;
     }
+    if (isDemoMode() || !auth?.currentUser) {
+      return false;
+    }
+
     try {
       const sub = await notificationService.registerWebPushSubscription(userId);
       if (!sub) return false;
 
+      // Ensure auth token is ready before telling the user to close/lock the app
+      const idToken = await auth.currentUser.getIdToken();
+      if (!idToken) return false;
+
       const subData = typeof sub.toJSON === 'function' ? sub.toJSON() : sub;
-      await notificationService.sendWebPush(
-        [subData],
-        'ColocManager 📲',
-        'Notification reçue avec succès alors que l\'application était fermée !',
-        { test: true },
-        delaySeconds
-      );
-      return true;
+      const isEn = useLanguageStore.getState().language === 'en';
+      const title = 'ColocManager';
+      const body = isEn
+        ? 'Notification received successfully while the app was closed!'
+        : "Notification reçue avec succès alors que l'application était fermée !";
+      const notifId = `test-closed-${Date.now()}`;
+
+      let wentBackground = false;
+      const handleVisibilityChange = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          wentBackground = true;
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+      }
+
+      try {
+        const pushPromise = notificationService.sendWebPush(
+          [subData],
+          title,
+          body,
+          { test: true, notifId },
+          delaySeconds,
+          userId || auth.currentUser.uid
+        );
+
+        // Notify caller immediately so UI tells user to lock/close app without blocking for delaySeconds
+        onScheduled?.();
+
+        const result = await pushPromise;
+        if (result) {
+          return result.delivered > 0;
+        }
+        // If the page moved to background/closed, keepalive lets the server deliver even if JS fetch aborts
+        return wentBackground;
+      } finally {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+        }
+      }
     } catch (err) {
       console.warn('Error scheduling closed app test push:', err);
       return false;
@@ -334,19 +545,13 @@ export const notificationService = {
   },
 
   /**
-   * Schedules a local notification to fire after a specified number of seconds.
-   *
-   * @param title - Notification title
-   * @param body - Notification message body
-   * @param seconds - Delay in seconds before triggering
-   * @returns Notification ID string
-   */
-  /**
    * Dispatches an immediate system notification across both native (Expo)
    * and Web / PWA environments (ServiceWorker / Web Notifications API).
    */
   async showSystemNotification(title: string, body: string, data?: any): Promise<void> {
     try {
+      const tag = data?.notifId ? `colocmanager-${data.notifId}` : undefined;
+
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
         if ('Notification' in window && Notification.permission === 'granted') {
           if ('serviceWorker' in navigator) {
@@ -358,6 +563,7 @@ export const notificationService = {
                   icon: '/icon.png',
                   badge: '/icon.png',
                   data,
+                  ...(tag ? { tag } : {}),
                 });
                 return;
               }
@@ -369,6 +575,7 @@ export const notificationService = {
             new Notification(title, {
               body,
               icon: '/icon.png',
+              ...(tag ? { tag } : {}),
             });
             return;
           } catch {
@@ -489,20 +696,44 @@ export const notificationService = {
         const recipientUserDoc = await getDoc(doc(db, 'users', recipientUid));
         if (recipientUserDoc.exists()) {
           const userData = recipientUserDoc.data();
-          const pushToken = userData?.fcmToken;
-          if (pushToken) {
-            await notificationService.sendExpoPush(pushToken, title, body, {
-              type,
-              referenceId,
-            });
-          }
+          const isAllowed = isNotificationAllowedByPreferences(
+            { type, title, body },
+            userData?.notificationPreferences
+          );
 
-          const webSubs = userData?.webPushSubscriptions;
-          if (Array.isArray(webSubs) && webSubs.length > 0) {
-            await notificationService.sendWebPush(webSubs, title, body, {
+          if (isAllowed) {
+            const isEnglish = userData?.language === 'en';
+            const cleanTitle = stripLeadingEmojis(title) || title;
+            const cleanBody = stripLeadingEmojis(body) || body;
+            const pushTitle = translateNotificationTitle(cleanTitle, isEnglish);
+            const pushBody = translateNotificationBody(cleanBody, isEnglish);
+            const pushData = {
               type,
-              referenceId,
-            });
+              ...(referenceId ? { referenceId } : {}),
+              notifId: notifRef.id,
+            };
+
+            const pushToken = userData?.fcmToken;
+            if (pushToken) {
+              await notificationService.sendExpoPush(
+                pushToken,
+                pushTitle,
+                pushBody,
+                pushData
+              );
+            }
+
+            const webSubs = userData?.webPushSubscriptions;
+            if (Array.isArray(webSubs) && webSubs.length > 0) {
+              await notificationService.sendWebPush(
+                webSubs,
+                pushTitle,
+                pushBody,
+                pushData,
+                undefined,
+                recipientUid
+              );
+            }
           }
         }
       } catch {

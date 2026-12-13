@@ -1,9 +1,11 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import * as Notifications from 'expo-notifications';
 import { useAuthStore } from '../store/useAuthStore';
 import { useNotificationPreferences } from '../store/useNotificationPreferences';
 import { useLanguageStore } from '../store/useLanguageStore';
-import { notificationService } from '../services/notificationService';
+import {
+  notificationService,
+  isNotificationAllowedByPreferences,
+} from '../services/notificationService';
 import {
   translateNotificationTitle,
   translateNotificationBody,
@@ -13,6 +15,7 @@ import { AppNotification } from '../types';
 
 const globallySeenNotifIds = new Set<string>();
 let globalInitialLoadDone = false;
+let globalActiveUid: string | null = null;
 
 /**
  * Custom React hook for managing push notification permissions, device registration,
@@ -177,9 +180,18 @@ export function useNotifications() {
   useEffect(() => {
     if (!user?.uid) {
       setNotifications([]);
+      globalActiveUid = null;
       globallySeenNotifIds.clear();
       globalInitialLoadDone = false;
       return;
+    }
+
+    if (globalActiveUid !== user.uid) {
+      globalActiveUid = user.uid;
+      globallySeenNotifIds.clear();
+      globalInitialLoadDone = false;
+      useNotificationPreferences.getState().loadFromFirestore(user.uid).catch(() => {});
+      useLanguageStore.getState().loadLanguageFromFirestore(user.uid).catch(() => {});
     }
 
     // Auto-sync Web Push subscription for closed-app background delivery
@@ -192,71 +204,31 @@ export function useNotifications() {
 
         if (!globalInitialLoadDone) {
           // Record existing notification IDs so initial mount doesn't re-trigger push
-          newNotifs.forEach((n) => globallySeenNotifIds.add(n.id));
+          newNotifs.forEach((n) => globallySeenNotifIds.add(n.notifId || n.id));
           globalInitialLoadDone = true;
           return;
         }
 
         const prefs = useNotificationPreferences.getState();
         if (!prefs.notificationsEnabled) {
-          newNotifs.forEach((n) => globallySeenNotifIds.add(n.id));
+          newNotifs.forEach((n) => globallySeenNotifIds.add(n.notifId || n.id));
           return;
         }
 
         newNotifs.forEach((notif) => {
-          if (!notif.isRead && !globallySeenNotifIds.has(notif.id)) {
-            globallySeenNotifIds.add(notif.id);
+          const resolvedNotifId = notif.notifId || notif.id;
+          if (!notif.isRead && !globallySeenNotifIds.has(resolvedNotifId)) {
+            globallySeenNotifIds.add(resolvedNotifId);
 
-            let isAllowed = true;
-            const titleLower = (notif.title || '').toLowerCase();
-            const bodyLower = (notif.body || '').toLowerCase();
-            const isShopping =
-              notif.type === 'shopping' ||
-              notif.type === 'purchase_turn' ||
-              (notif.type === 'reminder' &&
-                (titleLower.includes('achat') ||
-                  bodyLower.includes('achat') ||
-                  bodyLower.includes('acheter') ||
-                  bodyLower.includes('course') ||
-                  bodyLower.includes('racheter') ||
-                  titleLower.includes('restock') ||
-                  bodyLower.includes('restock')));
-            const isCleaning =
-              notif.type === 'cleaning' ||
-              notif.type === 'cleaning_turn' ||
-              (notif.type === 'reminder' &&
-                (titleLower.includes('ménage') ||
-                  bodyLower.includes('ménage') ||
-                  bodyLower.includes('nettoy') ||
-                  bodyLower.includes('tâche') ||
-                  titleLower.includes('clean') ||
-                  bodyLower.includes('clean') ||
-                  titleLower.includes('chore')));
-            const isAdmin = notif.type === 'admin' || notif.type === 'admin_transfer';
-            const isGroup =
-              notif.type === 'group' ||
-              notif.type === 'member_joined' ||
-              notif.type === 'member_left';
-
-            if (isShopping && !prefs.shoppingReminders) {
-              isAllowed = false;
-            } else if (isCleaning && !prefs.cleaningReminders) {
-              isAllowed = false;
-            } else if (isAdmin && !prefs.adminUpdates) {
-              isAllowed = false;
-            } else if (isGroup && !prefs.groupUpdates) {
-              isAllowed = false;
-            }
-
-            if (isAllowed) {
+            if (isNotificationAllowedByPreferences(notif, prefs)) {
               const isEn = useLanguageStore.getState().language === 'en';
-              const cleanTitle = stripLeadingEmojis(notif.title);
-              const cleanBody = stripLeadingEmojis(notif.body);
+              const cleanTitle = stripLeadingEmojis(notif.title) || notif.title;
+              const cleanBody = stripLeadingEmojis(notif.body) || notif.body;
               const title = translateNotificationTitle(cleanTitle, isEn);
               const body = translateNotificationBody(cleanBody, isEn);
 
               notificationService
-                .showSystemNotification(title, body, { notifId: notif.id })
+                .showSystemNotification(title, body, { notifId: resolvedNotifId })
                 .catch((e) => console.warn('Push dispatch error:', e));
             }
           }

@@ -1,4 +1,15 @@
 /**
+ * Synced notification preferences controlling foreground and remote push delivery.
+ */
+export interface NotificationPreferences {
+  notificationsEnabled: boolean;
+  shoppingReminders: boolean;
+  cleaningReminders: boolean;
+  adminUpdates: boolean;
+  groupUpdates: boolean;
+}
+
+/**
  * User interface representing an authenticated user profile in ColocManager.
  */
 export interface User {
@@ -11,6 +22,12 @@ export interface User {
   groupId?: string | null;
   createdAt: Date | string;
   updatedAt?: Date | string;
+
+  /** Synced notification category preferences */
+  notificationPreferences?: NotificationPreferences;
+
+  /** Preferred UI and push notification language ('fr' | 'en') */
+  language?: 'fr' | 'en';
 
   /** Platform Super-Administrator privileges */
   isSuperAdmin?: boolean;
