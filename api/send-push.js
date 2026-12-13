@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const webpush = require('web-push');
 
 const DEFAULT_VAPID_PUBLIC_KEY =
-  'BN29BeOIv9Jrkh5opy8rSf2BWgRUI5Mk9-I07X_7gXT2Q1rJpZO9gKgPkSpMEgw175Sl7iT4v2lsgzi3ADPpeZs';
+  'BDh2-B4iLPRCwHW1fJtZt9kGDDvL5sBi6zbqAin9nPgkpB7hWaE15BwmA0SFjZrdMrsMTXMaQroLFr5a-UXEFdY';
 const DEFAULT_VAPID_SUBJECT = 'mailto:admin@colocmanager.app';
 
 const AUTH_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'colocmanager-30703';

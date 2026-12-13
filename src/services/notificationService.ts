@@ -118,7 +118,7 @@ const notifyDemoNotificationSubscribers = async (userId: string) => {
   }
 };
 
-const VAPID_PUBLIC_KEY = 'BN29BeOIv9Jrkh5opy8rSf2BWgRUI5Mk9-I07X_7gXT2Q1rJpZO9gKgPkSpMEgw175Sl7iT4v2lsgzi3ADPpeZs';
+const VAPID_PUBLIC_KEY = 'BDh2-B4iLPRCwHW1fJtZt9kGDDvL5sBi6zbqAin9nPgkpB7hWaE15BwmA0SFjZrdMrsMTXMaQroLFr5a-UXEFdY';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
