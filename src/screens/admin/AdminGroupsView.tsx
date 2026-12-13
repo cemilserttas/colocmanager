@@ -1,297 +1,539 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import {
   View,
   StyleSheet,
-  ScrollView,
+  FlatList,
   TouchableOpacity,
 } from 'react-native';
 import {
   Text,
   TextInput,
   Button,
-  Dialog,
-  Portal,
   Snackbar,
-  ActivityIndicator,
+  HelperText,
 } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { Group } from '../../types';
+import { Group, User } from '../../types';
 import { adminService } from '../../services/adminService';
 import { groupService } from '../../services/groupService';
 import { useAuth } from '../../hooks/useAuth';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
-import { soundService } from '../../services/soundService';
+import { useThemeStore } from '../../store/useThemeStore';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
+import { useLanguageStore } from '../../store/useLanguageStore';
+import {
+  useWindowSizeClass,
+  useBottomChromeInset,
+} from '../../hooks/useAdaptiveLayout';
+import { AccessibleDialog } from '../../components/common/AccessibleDialog';
+import { CardListSkeleton } from '../../components/common/CardListSkeleton';
+import { feedbackService } from '../../services/feedbackService';
+import { formatLongDate } from '../../utils/dateFormat';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
 
 interface AdminGroupsViewProps {
   groups: Group[];
+  users?: User[];
   loading: boolean;
   onRefresh: () => void;
 }
 
 export const AdminGroupsView: React.FC<AdminGroupsViewProps> = ({
   groups,
+  users = [],
   loading,
   onRefresh,
 }) => {
   const { user: currentUser } = useAuth();
   const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
+  const tokens = getThemeTokens(isDark);
+  const { t, language } = useLanguageStore();
+  const { horizontalPadding, contentMaxWidth } = useWindowSizeClass();
+  const { snackbarBottom } = useBottomChromeInset({ includeTabBar: false });
 
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Delete modal state
+  // Delete cascade modal state (typed-name confirmation)
   const [deleteModalGroup, setDeleteModalGroup] = useState<Group | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [deleteConfirmError, setDeleteConfirmError] = useState<string | null>(null);
   const [submittingAction, setSubmittingAction] = useState(false);
 
   // Feedback Snackbar
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
 
+  // Human admin display name lookup (replaces raw g.adminUid.slice(0, 10))
+  const userNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    users.forEach((u) => {
+      const label = u.displayName?.trim() || u.email?.trim() || t('adminUnnamedUser');
+      if (u.uid) map.set(u.uid, label);
+      if (u.id) map.set(u.id, label);
+    });
+    return map;
+  }, [users, t]);
+
+  const resolveAdminName = useCallback(
+    (adminUid?: string | null): string => {
+      if (!adminUid) return t('adminNotAvailable');
+      return userNameById.get(adminUid) || t('adminPillLabel');
+    },
+    [userNameById, t]
+  );
+
   const filteredGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return groups;
-    return groups.filter(
-      (g) =>
+    return groups.filter((g) => {
+      const adminName = g.adminUid ? (userNameById.get(g.adminUid) || '').toLowerCase() : '';
+      return (
         g.name?.toLowerCase().includes(q) ||
         g.inviteCode?.toLowerCase().includes(q) ||
-        g.id?.toLowerCase().includes(q) ||
-        g.adminUid?.toLowerCase().includes(q)
-    );
-  }, [groups, searchQuery]);
+        adminName.includes(q)
+      );
+    });
+  }, [groups, searchQuery, userNameById]);
 
   const handleCopyCode = async (code: string) => {
-    soundService.playPopSound();
-    await Clipboard.setStringAsync(code);
-    setSnackbarMessage(`Code d'invitation "${code}" copié dans le presse-papier !`);
-  };
-
-  const handleRegenerateCode = async (groupId: string) => {
-    soundService.playPopSound();
+    if (!code) return;
+    feedbackService.selection();
     try {
-      const newCode = await groupService.regenerateInviteCode(groupId);
-      soundService.playSuccessSound();
-      setSnackbarMessage(`Nouveau code généré : ${newCode}`);
-      onRefresh();
-    } catch (err: any) {
-      setSnackbarMessage(err?.message || 'Erreur lors de la régénération du code.');
+      await Clipboard.setStringAsync(code);
+      setSnackbarMessage(t('adminCodeCopied', { code }));
+    } catch {
+      setSnackbarMessage(code);
     }
   };
 
+  const handleRegenerateCode = async (groupId: string) => {
+    feedbackService.selection();
+    try {
+      const newCode = await groupService.regenerateInviteCode(groupId);
+      feedbackService.success();
+      setSnackbarMessage(t('adminNewCodeGenerated', { code: newCode }));
+      onRefresh();
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language));
+    }
+  };
+
+  const expectedGroupName = deleteModalGroup?.name?.trim() || '';
+  const isDeleteNameValid =
+    expectedGroupName.length > 0 &&
+    deleteConfirmInput.trim().toLowerCase() === expectedGroupName.toLowerCase();
+
   const handleConfirmDelete = async () => {
     if (!deleteModalGroup) return;
-    soundService.playPopSound();
+    if (!isDeleteNameValid) {
+      setDeleteConfirmError(t('adminTypeNameMismatch'));
+      feedbackService.error();
+      return;
+    }
+
     setSubmittingAction(true);
+    setDeleteConfirmError(null);
     try {
       await adminService.deleteGroupCascade(deleteModalGroup.id, currentUser);
-      soundService.playSuccessSound();
-      setSnackbarMessage(`Colocation "${deleteModalGroup.name}" supprimée avec succès.`);
+      feedbackService.success();
+      setSnackbarMessage(
+        t('adminGroupDeletedSuccess', { name: deleteModalGroup.name })
+      );
       setDeleteModalGroup(null);
+      setDeleteConfirmInput('');
       onRefresh();
-    } catch (err: any) {
-      setSnackbarMessage(err?.message || 'Erreur lors de la suppression de la colocation.');
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language));
     } finally {
       setSubmittingAction(false);
     }
   };
 
+  const renderGroupItem = useCallback(
+    ({ item: g }: { item: Group }) => {
+      const memberCount = g.memberCount || 1;
+      const memberCountLabel =
+        memberCount === 1
+          ? t('roommateCountOne')
+          : t('roommatesCount', { count: memberCount });
+      const adminDisplayName = resolveAdminName(g.adminUid);
+      const createdDate = g.createdAt
+        ? formatLongDate(g.createdAt, language)
+        : t('adminNotAvailable');
+
+      return (
+        <View
+          style={[
+            styles.groupCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: tokens.borderSubtle,
+            },
+          ]}
+        >
+          {/* Header Row */}
+          <View style={styles.groupHeaderRow}>
+            <View
+              style={[styles.iconBubble, { backgroundColor: tokens.warningSoft }]}
+              importantForAccessibility="no-hide-descendants"
+            >
+              <MaterialCommunityIcons
+                name="home-group"
+                size={24}
+                color={tokens.warning}
+              />
+            </View>
+
+            <View style={styles.groupInfo}>
+              <Text
+                style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}
+                numberOfLines={2}
+              >
+                {g.name}
+              </Text>
+              <Text
+                style={[TYPOGRAPHY.caption, styles.metaLine, { color: tokens.textSecondary }]}
+              >
+                {t('adminLocalAdmin', { name: adminDisplayName })}
+              </Text>
+              <Text
+                style={[TYPOGRAPHY.caption, styles.metaLine, { color: tokens.textSecondary }]}
+              >
+                {t('adminCreatedOn', { date: createdDate })}
+              </Text>
+            </View>
+
+            <View
+              style={[
+                styles.memberPill,
+                { backgroundColor: tokens.bg, borderColor: tokens.borderSubtle },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="account-multiple-outline"
+                size={15}
+                color={tokens.textSecondary}
+                importantForAccessibility="no"
+              />
+              <Text style={[TYPOGRAPHY.caption, { color: tokens.text }]}>
+                {memberCountLabel}
+              </Text>
+            </View>
+          </View>
+
+          {/* Invite Code Box */}
+          <View
+            style={[
+              styles.inviteCodeBox,
+              {
+                backgroundColor: tokens.primarySoft,
+                borderColor: tokens.primary,
+              },
+            ]}
+          >
+            <View style={styles.inviteCodeMeta}>
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  styles.inviteLabel,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {t('inviteCodeTitle')}
+              </Text>
+              <Text
+                selectable
+                style={[
+                  TYPOGRAPHY.title,
+                  styles.inviteCodeValue,
+                  { color: tokens.primary },
+                ]}
+              >
+                {g.inviteCode || t('adminNotAvailable')}
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              activeOpacity={0.8}
+              disabled={!g.inviteCode}
+              onPress={() => handleCopyCode(g.inviteCode)}
+              accessibilityRole="button"
+              accessibilityLabel={`${t('copyCode')} ${g.inviteCode || ''}`}
+              style={[
+                styles.copyCodeBtn,
+                { backgroundColor: tokens.primary },
+                !g.inviteCode && { opacity: 0.5 },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="content-copy"
+                size={18}
+                color={tokens.onPrimary}
+                importantForAccessibility="no"
+              />
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  { color: tokens.onPrimary },
+                ]}
+              >
+                {t('copyCode')}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Action Buttons Row (all >= 48dp) */}
+          <View
+            style={[
+              styles.actionsRow,
+              { borderTopColor: tokens.borderSubtle },
+            ]}
+          >
+            <Button
+              mode="outlined"
+              icon="refresh"
+              onPress={() => handleRegenerateCode(g.id)}
+              style={[styles.actionBtn, { borderColor: tokens.borderInput }]}
+              contentStyle={styles.touchBtnContent}
+              textColor={tokens.text}
+              labelStyle={styles.actionBtnLabel}
+              accessibilityLabel={`${t('regenerateCode')} — ${g.name}`}
+            >
+              {t('regenerateCode')}
+            </Button>
+
+            <Button
+              mode="text"
+              icon="delete-outline"
+              textColor={tokens.error}
+              onPress={() => {
+                feedbackService.selection();
+                setDeleteConfirmInput('');
+                setDeleteConfirmError(null);
+                setDeleteModalGroup(g);
+              }}
+              style={styles.actionBtn}
+              contentStyle={styles.touchBtnContent}
+              labelStyle={styles.actionBtnLabel}
+              accessibilityLabel={`${t('adminDeleteGroupBtn')} — ${g.name}`}
+            >
+              {t('adminDeleteGroupBtn')}
+            </Button>
+          </View>
+        </View>
+      );
+    },
+    [language, resolveAdminName, t, tokens]
+  );
+
   return (
     <View style={styles.container}>
       {/* Search Header */}
-      <View style={styles.headerControls}>
+      <View
+        style={[
+          styles.headerControls,
+          {
+            paddingHorizontal: horizontalPadding,
+            maxWidth: contentMaxWidth,
+          },
+        ]}
+      >
         <TextInput
-          placeholder="Rechercher une colocation par nom, code (ex: ABC-1234)..."
+          placeholder={t('adminSearchGroupsPlaceholder')}
           value={searchQuery}
           onChangeText={setSearchQuery}
           mode="outlined"
           left={<TextInput.Icon icon="magnify" />}
-          right={searchQuery ? <TextInput.Icon icon="close" onPress={() => setSearchQuery('')} /> : undefined}
-          style={styles.searchInput}
+          right={
+            searchQuery ? (
+              <TextInput.Icon
+                icon="close"
+                onPress={() => setSearchQuery('')}
+                accessibilityLabel={t('close')}
+              />
+            ) : undefined
+          }
+          style={[styles.searchInput, { backgroundColor: tokens.inputBg }]}
           textColor={tokens.text}
-          outlineColor={tokens.borderSubtle}
+          outlineColor={tokens.borderInput}
           activeOutlineColor={tokens.primary}
+          accessibilityLabel={t('adminSearchGroupsPlaceholder')}
         />
-        <Text variant="labelSmall" style={{ color: tokens.textSecondary, marginLeft: 4 }}>
-          {filteredGroups.length} colocation(s) répertoriée(s)
+        <Text
+          style={[
+            TYPOGRAPHY.caption,
+            styles.countText,
+            { color: tokens.textSecondary },
+          ]}
+        >
+          {t('adminGroupsCount', { count: filteredGroups.length })}
         </Text>
       </View>
 
-      {/* Group List */}
+      {/* Virtualized Groups List (UX-33) */}
       {loading && groups.length === 0 ? (
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color={tokens.primary} />
-          <Text style={[styles.loadingText, { color: tokens.textSecondary }]}>
-            Chargement des colocations...
-          </Text>
-        </View>
-      ) : filteredGroups.length === 0 ? (
-        <View style={styles.emptyContainer}>
-          <Text style={{ fontSize: 36, marginBottom: 8 }}>🏠</Text>
-          <Text variant="titleMedium" style={{ fontWeight: '800', color: tokens.text }}>
-            Aucune colocation trouvée
-          </Text>
-          <Text variant="bodySmall" style={{ color: tokens.textSecondary, marginTop: 4 }}>
-            Vérifiez l'orthographe ou le code d'invitation.
-          </Text>
+        <View
+          style={[
+            styles.skeletonWrapper,
+            {
+              paddingHorizontal: horizontalPadding,
+              maxWidth: contentMaxWidth,
+            },
+          ]}
+        >
+          <CardListSkeleton
+            count={4}
+            variant="card"
+            accessibilityLabel={t('adminLoadingGroups')}
+          />
         </View>
       ) : (
-        <ScrollView contentContainerStyle={styles.listContent} showsVerticalScrollIndicator={false}>
-          {filteredGroups.map((g) => {
-            const memberCount = g.memberCount || 1;
-
-            return (
-              <View
-                key={g.id}
+        <FlatList
+          data={filteredGroups}
+          keyExtractor={(item) => item.id}
+          renderItem={renderGroupItem}
+          contentContainerStyle={[
+            styles.listContent,
+            {
+              paddingHorizontal: horizontalPadding,
+              maxWidth: contentMaxWidth,
+            },
+          ]}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          ItemSeparatorComponent={() => <View style={styles.separator} />}
+          ListEmptyComponent={
+            <View
+              style={[
+                styles.emptyCard,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="home-search-outline"
+                size={36}
+                color={tokens.textTertiary}
+                importantForAccessibility="no"
+              />
+              <Text
                 style={[
-                  styles.groupCard,
-                  {
-                    backgroundColor: tokens.card,
-                    borderColor: tokens.border,
-                  },
+                  TYPOGRAPHY.subtitle,
+                  styles.emptyTitle,
+                  { color: tokens.text },
                 ]}
               >
-                {/* Header Row */}
-                <View style={styles.groupHeaderRow}>
-                  <View
-                    style={[
-                      styles.iconBubble,
-                      { backgroundColor: isDark ? 'rgba(255, 149, 0, 0.2)' : 'rgba(255, 149, 0, 0.12)' },
-                    ]}
-                  >
-                    <Text style={{ fontSize: 24 }}>🏠</Text>
-                  </View>
-
-                  <View style={styles.groupInfo}>
-                    <Text variant="titleMedium" style={[styles.groupName, { color: tokens.text }]}>
-                      {g.name}
-                    </Text>
-                    <Text variant="bodySmall" style={{ color: tokens.textSecondary }}>
-                      Admin local : {g.adminUid ? `ID ${g.adminUid.slice(0, 10)}...` : 'N/C'}
-                    </Text>
-                    <Text variant="labelSmall" style={{ color: tokens.textSecondary, marginTop: 2 }}>
-                      Créée le {g.createdAt ? new Date(g.createdAt).toLocaleDateString('fr-FR') : 'N/C'}
-                    </Text>
-                  </View>
-
-                  {/* Member count pill */}
-                  <View style={[styles.memberPill, { backgroundColor: isDark ? 'rgba(255, 255, 255, 0.1)' : '#F1F5F9' }]}>
-                    <Text style={{ fontSize: 12, fontWeight: '800', color: tokens.text }}>
-                      👥 {memberCount} coloc{memberCount > 1 ? 's' : ''}
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Invite Code Box */}
-                <View
-                  style={[
-                    styles.inviteCodeBox,
-                    {
-                      backgroundColor: isDark ? 'rgba(10, 132, 255, 0.1)' : 'rgba(10, 132, 255, 0.06)',
-                      borderColor: 'rgba(10, 132, 255, 0.3)',
-                    },
-                  ]}
-                >
-                  <View style={{ flex: 1 }}>
-                    <Text variant="labelSmall" style={{ color: tokens.textSecondary }}>
-                      CODE D'INVITATION
-                    </Text>
-                    <Text variant="titleMedium" style={{ fontWeight: '900', color: tokens.primary, letterSpacing: 1.5 }}>
-                      {g.inviteCode || 'N/C'}
-                    </Text>
-                  </View>
-
-                  <TouchableOpacity
-                    onPress={() => handleCopyCode(g.inviteCode)}
-                    style={[styles.smallBtn, { backgroundColor: tokens.primary }]}
-                  >
-                    <Text style={{ color: '#FFFFFF', fontWeight: '800', fontSize: 12 }}>
-                      📋 Copier
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                {/* Action Buttons Row */}
-                <View style={styles.actionsRow}>
-                  <Button
-                    mode="outlined"
-                    compact
-                    icon="refresh"
-                    onPress={() => handleRegenerateCode(g.id)}
-                    style={[styles.actionBtn, { borderColor: tokens.border }]}
-                    textColor={tokens.text}
-                    labelStyle={{ fontSize: 12, fontWeight: '700' }}
-                  >
-                    Régénérer code
-                  </Button>
-
-                  <Button
-                    mode="text"
-                    compact
-                    icon="delete-outline"
-                    textColor={tokens.error}
-                    onPress={() => {
-                      soundService.playPopSound();
-                      setDeleteModalGroup(g);
-                    }}
-                    style={styles.actionBtn}
-                    labelStyle={{ fontSize: 12, fontWeight: '700' }}
-                  >
-                    Supprimer la colocation
-                  </Button>
-                </View>
-              </View>
-            );
-          })}
-        </ScrollView>
+                {t('adminNoGroupsFound')}
+              </Text>
+              <Text
+                style={[
+                  TYPOGRAPHY.body,
+                  styles.emptySub,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {t('adminCheckSpelling')}
+              </Text>
+            </View>
+          }
+        />
       )}
 
-      {/* Delete Group Cascade Dialog */}
-      <Portal>
-        <Dialog
-          visible={Boolean(deleteModalGroup)}
-          onDismiss={() => setDeleteModalGroup(null)}
-          style={{ backgroundColor: tokens.card, borderRadius: 24 }}
-        >
-          <Dialog.Title style={{ fontWeight: '900', color: tokens.error }}>
-            ⚠️ Supprimer définitivement cette colocation ?
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.text }}>
-              Êtes-vous certain de vouloir supprimer la colocation{' '}
-              <Text style={{ fontWeight: '800' }}>"{deleteModalGroup?.name}"</Text> ?
-            </Text>
-            <Text variant="bodySmall" style={{ color: tokens.error, marginTop: 10 }}>
-              Cette action supprimera également tous les enregistrements de membres, produits et tâches de ce foyer. Les membres redeviendront sans colocation.
-            </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
+      {/* Delete Group Cascade Dialog with exact impact summary + typed-name confirmation */}
+      <AccessibleDialog
+        visible={Boolean(deleteModalGroup)}
+        onDismiss={() => !submittingAction && setDeleteModalGroup(null)}
+        title={t('adminDeleteGroupTitle')}
+        variant="auto"
+        actions={
+          <>
             <Button
+              mode="text"
               onPress={() => setDeleteModalGroup(null)}
               textColor={tokens.textSecondary}
               disabled={submittingAction}
+              contentStyle={styles.touchBtnContent}
             >
-              Annuler
+              {t('cancel')}
             </Button>
             <Button
+              mode="contained"
               onPress={handleConfirmDelete}
-              textColor="#FFFFFF"
+              textColor={tokens.onError}
               buttonColor={tokens.error}
               loading={submittingAction}
-              disabled={submittingAction}
-              style={{ borderRadius: 16 }}
+              disabled={submittingAction || !isDeleteNameValid}
+              contentStyle={styles.touchBtnContent}
+              style={styles.dialogPrimaryBtn}
             >
-              Supprimer tout
+              {t('adminDeleteGroupConfirm')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
+          </>
+        }
+      >
+        <View
+          style={[
+            styles.impactBox,
+            { backgroundColor: tokens.errorSoft, borderColor: tokens.error },
+          ]}
+        >
+          <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+            {t('adminDeleteGroupBody', {
+              name: deleteModalGroup?.name || '',
+              count: deleteModalGroup?.memberCount || 1,
+            })}
+          </Text>
+        </View>
 
-      {/* Snackbar feedback */}
+        <Text
+          style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}
+        >
+          {t('adminTypeNameToConfirm', { name: expectedGroupName })}
+        </Text>
+        <TextInput
+          value={deleteConfirmInput}
+          onChangeText={(val) => {
+            setDeleteConfirmInput(val);
+            if (deleteConfirmError) setDeleteConfirmError(null);
+          }}
+          mode="outlined"
+          placeholder={t('adminTypeNamePlaceholder')}
+          textColor={tokens.text}
+          outlineColor={tokens.borderInput}
+          activeOutlineColor={tokens.error}
+          style={{ backgroundColor: tokens.inputBg }}
+          disabled={submittingAction}
+          accessibilityLabel={t('adminTypeNameToConfirm', {
+            name: expectedGroupName,
+          })}
+        />
+        {deleteConfirmError ? (
+          <HelperText type="error" visible>
+            {deleteConfirmError}
+          </HelperText>
+        ) : null}
+      </AccessibleDialog>
+
+      {/* Accessible Snackbar */}
       <Snackbar
         visible={Boolean(snackbarMessage)}
         onDismiss={() => setSnackbarMessage(null)}
         duration={3500}
-        style={{ backgroundColor: tokens.card, borderColor: tokens.border, borderWidth: 1 }}
+        wrapperStyle={{ bottom: snackbarBottom, zIndex: 9999 }}
+        style={[
+          styles.snackbar,
+          { backgroundColor: tokens.snackbarBg, borderColor: tokens.borderSubtle },
+        ]}
       >
-        <Text style={{ color: tokens.text }}>{snackbarMessage}</Text>
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+        >
+          {snackbarMessage || ''}
+        </Text>
       </Snackbar>
     </View>
   );
@@ -302,97 +544,148 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   headerControls: {
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 8,
-    maxWidth: 900,
+    paddingTop: SPACING.md,
+    paddingBottom: SPACING.sm,
     width: '100%',
     alignSelf: 'center',
   },
   searchInput: {
-    marginBottom: 4,
-    backgroundColor: 'transparent',
+    marginBottom: SPACING.xs,
   },
-  loadingContainer: {
-    paddingVertical: 60,
-    alignItems: 'center',
+  countText: {
+    marginLeft: SPACING.xs,
+    fontWeight: '400',
   },
-  loadingText: {
-    marginTop: 12,
-    fontWeight: '600',
-  },
-  emptyContainer: {
-    paddingVertical: 60,
-    alignItems: 'center',
-  },
-  listContent: {
-    padding: 16,
-    paddingBottom: 40,
-    maxWidth: 900,
+  skeletonWrapper: {
     width: '100%',
     alignSelf: 'center',
-    gap: 12,
+    paddingTop: SPACING.md,
+  },
+  listContent: {
+    paddingTop: SPACING.sm,
+    paddingBottom: 48,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  separator: {
+    height: SPACING.md,
   },
   groupCard: {
-    padding: 18,
-    borderRadius: 22,
-    borderWidth: 1.5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    elevation: 2,
+    padding: SPACING.lg,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
   },
   groupHeaderRow: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
+    gap: SPACING.md,
   },
   iconBubble: {
     width: 48,
     height: 48,
-    borderRadius: 24,
+    borderRadius: RADII.md,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   groupInfo: {
     flex: 1,
-    marginLeft: 12,
+    minWidth: 0,
   },
-  groupName: {
-    fontWeight: '800',
+  metaLine: {
+    marginTop: 2,
+    fontWeight: '400',
   },
   memberPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.xs,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.xs,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
   },
   inviteCodeBox: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 14,
+    flexWrap: 'wrap',
+    gap: SPACING.md,
+    padding: SPACING.md,
+    borderRadius: RADII.md,
     borderWidth: 1,
-    marginTop: 14,
+    marginTop: SPACING.lg,
   },
-  smallBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 12,
+  inviteCodeMeta: {
+    flex: 1,
+    minWidth: 140,
+  },
+  inviteLabel: {
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  inviteCodeValue: {
+    letterSpacing: 1.5,
+    marginTop: 2,
+  },
+  copyCodeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.lg,
+    borderRadius: RADII.md,
   },
   actionsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 8,
-    marginTop: 14,
-    paddingTop: 12,
+    flexWrap: 'wrap',
+    gap: SPACING.sm,
+    marginTop: SPACING.md,
+    paddingTop: SPACING.md,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(150, 150, 150, 0.2)',
   },
   actionBtn: {
-    borderRadius: 14,
+    borderRadius: RADII.md,
+  },
+  touchBtnContent: {
+    minHeight: SPACING.touchMin,
+  },
+  actionBtnLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  impactBox: {
+    padding: SPACING.md,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    marginBottom: SPACING.lg,
+  },
+  fieldLabel: {
+    marginBottom: SPACING.xs,
+  },
+  dialogPrimaryBtn: {
+    borderRadius: RADII.md,
+  },
+  emptyCard: {
+    alignItems: 'center',
+    padding: SPACING.xxl,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    marginTop: SPACING.md,
+  },
+  emptyTitle: {
+    marginTop: SPACING.md,
+    textAlign: 'center',
+  },
+  emptySub: {
+    marginTop: SPACING.xs,
+    textAlign: 'center',
+  },
+  snackbar: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
   },
 });
 

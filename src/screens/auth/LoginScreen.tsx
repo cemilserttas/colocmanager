@@ -1,273 +1,609 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  View,
-  StyleSheet,
-  ScrollView,
-  TouchableOpacity,
   KeyboardAvoidingView,
   Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  TextInput as RNTextInput,
+  View,
 } from 'react-native';
-import {
-  Text,
-  Button,
-  TextInput,
-  Snackbar,
-} from 'react-native-paper';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Button, HelperText, Snackbar, Text, TextInput } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useAuth } from '../../hooks/useAuth';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
+import { useWindowSizeClass } from '../../hooks/useAdaptiveLayout';
+import { useThemeStore } from '../../store/useThemeStore';
 import { useLanguageStore } from '../../store/useLanguageStore';
-import { soundService } from '../../services/soundService';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
+import { feedbackService } from '../../services/feedbackService';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
+import type { LoginScreenProps } from '../../navigation/types';
 
-interface LoginScreenProps {
-  navigation: {
-    navigate: (screen: string) => void;
-  };
-}
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
- * Apple Liquid Glass Login Screen
+ * Accessible Login Screen (2026 Liquid Glass Content Layer — Solid Opaque Surfaces)
+ * Strictly enforces Decision #4: no demo/guest login entry point.
  */
-export const LoginScreen: React.FC<LoginScreenProps> = ({ navigation }) => {
+export const LoginScreen: React.FC<LoginScreenProps> = ({ navigation, route }) => {
+  const insets = useSafeAreaInsets();
   const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
-  const { t } = useLanguageStore();
+  const tokens = getThemeTokens(isDark);
+  const { language, setLanguage, t } = useLanguageStore();
+  const { formMaxWidth, horizontalPadding, isCompact } = useWindowSizeClass();
   const { login, loading, error: authError, clearError } = useAuth();
 
-  const [email, setEmail] = useState('');
+  const passwordInputRef = useRef<RNTextInput>(null);
+
+  const [email, setEmail] = useState(route?.params?.email ?? '');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const [snackbarVisible, setSnackbarVisible] = useState(false);
 
+  // Sync incoming email param (WCAG 3.3.7 Redundant Entry)
+  useEffect(() => {
+    const incomingEmail = route?.params?.email;
+    if (incomingEmail && incomingEmail.trim()) {
+      setEmail(incomingEmail.trim());
+    }
+  }, [route?.params?.email]);
+
+  // Clear stale auth store errors when leaving this screen
+  useEffect(() => {
+    return () => {
+      clearError?.();
+    };
+  }, [clearError]);
+
+  const handleSelectLanguage = (nextLang: 'fr' | 'en') => {
+    if (language === nextLang) return;
+    feedbackService.selection();
+    void setLanguage(nextLang);
+  };
+
   const handleLogin = async () => {
-    soundService.playPopSound();
     const trimmedEmail = email.trim();
-    if (!trimmedEmail || !password) {
-      setErrorMessage('Veuillez renseigner votre email et votre mot de passe.');
-      setSnackbarVisible(true);
+    let hasValidationError = false;
+
+    if (!trimmedEmail) {
+      setEmailError(t('fieldRequired'));
+      hasValidationError = true;
+    } else if (!EMAIL_REGEX.test(trimmedEmail)) {
+      setEmailError(t('invalidEmail'));
+      hasValidationError = true;
+    } else {
+      setEmailError(null);
+    }
+
+    if (!password) {
+      setPasswordError(t('fieldRequired'));
+      hasValidationError = true;
+    } else {
+      setPasswordError(null);
+    }
+
+    if (hasValidationError) {
+      feedbackService.error();
       return;
     }
 
+    clearError?.();
+    setSnackbarVisible(false);
+    setSnackbarMessage(null);
+
     try {
       await login(trimmedEmail, password);
-      soundService.playSuccessSound();
+      feedbackService.success();
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Erreur lors de la connexion.';
-      setErrorMessage(message);
+      feedbackService.error();
+      const message = sanitizeClientError(err, language, t('loginError'));
+      setSnackbarMessage(message);
       setSnackbarVisible(true);
     }
   };
 
-  return (
-    <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      style={[styles.flexContainer, { backgroundColor: tokens.bg }]}
-    >
-      <ScrollView
-        contentContainerStyle={styles.scrollContainer}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
-        {/* Brand Header with Liquid Glow */}
-        <View style={styles.header}>
-          <View
-            style={[
-              styles.logoBadge,
-              {
-                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.9)',
-                borderColor: tokens.border,
-              },
-            ]}
-          >
-            <Text style={styles.logoEmoji}>🏠</Text>
-          </View>
-          <Text variant="headlineMedium" style={[styles.appTitle, { color: tokens.text }]}>
-            ColocManager
-          </Text>
-          <Text variant="bodyMedium" style={[styles.subtitle, { color: tokens.textSecondary }]}>
-            {t('loginSubtitle')}
-          </Text>
-        </View>
+  const handleNavigateForgotPassword = () => {
+    feedbackService.selection();
+    clearError?.();
+    const trimmedEmail = email.trim();
+    navigation.navigate('ForgotPassword', trimmedEmail ? { email: trimmedEmail } : undefined);
+  };
 
-        {/* Liquid Glass Form Card */}
-        <View
-          style={[
-            styles.glassCard,
+  const handleNavigateRegister = () => {
+    feedbackService.selection();
+    clearError?.();
+    const trimmedEmail = email.trim();
+    navigation.navigate('Register', trimmedEmail ? { email: trimmedEmail } : undefined);
+  };
+
+  const activeSnackbarText =
+    snackbarMessage ||
+    (authError ? sanitizeClientError(authError, language, t('loginError')) : '');
+
+  const isSnackbarOpen = snackbarVisible || Boolean(authError);
+
+  return (
+    <SafeAreaView
+      edges={['top', 'bottom', 'left', 'right']}
+      style={[styles.safeArea, { backgroundColor: tokens.bg }]}
+    >
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : Platform.OS === 'android' ? 'height' : undefined}
+        style={styles.flexContainer}
+      >
+        <ScrollView
+          contentContainerStyle={[
+            styles.scrollContainer,
             {
-              backgroundColor: tokens.card,
-              borderColor: tokens.border,
+              paddingHorizontal: horizontalPadding,
+              paddingBottom: Math.max(insets.bottom, SPACING.xxl) + SPACING.xl,
             },
           ]}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
         >
-          <TextInput
-            label={t('emailLabel')}
-            value={email}
-            onChangeText={setEmail}
-            mode="outlined"
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={styles.input}
-            textColor={tokens.text}
-            outlineColor={tokens.borderSubtle}
-            activeOutlineColor={tokens.primary}
-            disabled={loading}
-          />
+          <View style={[styles.centeredColumn, !isCompact && { maxWidth: formMaxWidth }]}>
+            {/* Top Bar: FR | EN Language Toggle */}
+            <View style={styles.topBar}>
+              <View
+                accessibilityRole="radiogroup"
+                accessibilityLabel={t('languageSwitchLabel')}
+                style={[
+                  styles.languagePill,
+                  {
+                    backgroundColor: tokens.surfaceCard,
+                    borderColor: tokens.borderSubtle,
+                  },
+                ]}
+              >
+                <Pressable
+                  onPress={() => handleSelectLanguage('fr')}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('languageFrench')}
+                  accessibilityState={{ selected: language === 'fr' }}
+                  style={({ pressed }) => [
+                    styles.languageSegment,
+                    language === 'fr' && { backgroundColor: tokens.pillActiveBg },
+                    pressed && styles.pressedOpacity,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      TYPOGRAPHY.caption,
+                      {
+                        color: language === 'fr' ? tokens.pillActiveText : tokens.textSecondary,
+                      },
+                    ]}
+                  >
+                    FR
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => handleSelectLanguage('en')}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('languageEnglish')}
+                  accessibilityState={{ selected: language === 'en' }}
+                  style={({ pressed }) => [
+                    styles.languageSegment,
+                    language === 'en' && { backgroundColor: tokens.pillActiveBg },
+                    pressed && styles.pressedOpacity,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      TYPOGRAPHY.caption,
+                      {
+                        color: language === 'en' ? tokens.pillActiveText : tokens.textSecondary,
+                      },
+                    ]}
+                  >
+                    EN
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
 
-          <TextInput
-            label={t('passwordLabel')}
-            value={password}
-            onChangeText={setPassword}
-            mode="outlined"
-            secureTextEntry={!showPassword}
-            autoCapitalize="none"
-            right={
-              <TextInput.Icon
-                icon={showPassword ? 'eye-off' : 'eye'}
-                onPress={() => setShowPassword((prev) => !prev)}
-              />
-            }
-            style={styles.input}
-            textColor={tokens.text}
-            outlineColor={tokens.borderSubtle}
-            activeOutlineColor={tokens.primary}
-            disabled={loading}
-          />
-
-          {/* Forgot Password */}
-          <TouchableOpacity
-            onPress={() => navigation.navigate('ForgotPassword')}
-            style={styles.forgotPasswordContainer}
-            disabled={loading}
-          >
-            <Text variant="bodySmall" style={{ color: tokens.primary, fontWeight: '600' }}>
-              {t('forgotPasswordTitle')}
-            </Text>
-          </TouchableOpacity>
-
-          {/* Login Button */}
-          <Button
-            mode="contained"
-            onPress={handleLogin}
-            loading={loading}
-            disabled={loading}
-            buttonColor={tokens.primary}
-            textColor="#FFFFFF"
-            style={styles.submitButton}
-            contentStyle={styles.buttonContent}
-            labelStyle={{ fontWeight: '800', fontSize: 15 }}
-          >
-            {t('loginBtn')}
-          </Button>
-
-          {/* Register Link */}
-          <View style={styles.footer}>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary }}>
-              {t('newHere')}
-            </Text>
-            <TouchableOpacity
-              onPress={() => navigation.navigate('Register')}
-              disabled={loading}
-            >
-              <Text variant="bodyMedium" style={{ color: tokens.primary, fontWeight: '800' }}>
-                {t('registerTitle')}
+            {/* Brand Header */}
+            <View style={styles.header}>
+              <View
+                style={[
+                  styles.logoBadge,
+                  {
+                    backgroundColor: tokens.primarySoft,
+                    borderColor: tokens.borderSubtle,
+                  },
+                ]}
+                importantForAccessibility="no-hide-descendants"
+              >
+                <MaterialCommunityIcons
+                  name="home-variant"
+                  size={34}
+                  color={tokens.primary}
+                />
+              </View>
+              <Text
+                accessibilityRole="header"
+                style={[TYPOGRAPHY.display, styles.appTitle, { color: tokens.text }]}
+              >
+                ColocManager
               </Text>
-            </TouchableOpacity>
-          </View>
-        </View>
+              <Text
+                style={[TYPOGRAPHY.body, styles.subtitle, { color: tokens.textSecondary }]}
+              >
+                {t('loginSubtitle')}
+              </Text>
+            </View>
 
-        {/* Snackbar Error Feedback */}
-        <Snackbar
-          visible={snackbarVisible || Boolean(authError)}
-          onDismiss={() => {
-            setSnackbarVisible(false);
-            setErrorMessage(null);
-            clearError?.();
-          }}
-          duration={4000}
-          style={{ backgroundColor: tokens.error }}
+            {/* Solid Opaque Form Card */}
+            <View
+              style={[
+                styles.formCard,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              {/* Email Field */}
+              <View style={styles.fieldGroup}>
+                <Text
+                  nativeID="login-email-label"
+                  style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}
+                >
+                  {t('emailLabel')}
+                </Text>
+                <TextInput
+                  value={email}
+                  onChangeText={(text) => {
+                    setEmail(text);
+                    if (emailError) setEmailError(null);
+                    if (authError) clearError?.();
+                  }}
+                  mode="outlined"
+                  placeholder={language === 'en' ? 'name@example.com' : 'nom@exemple.fr'}
+                  placeholderTextColor={tokens.textTertiary}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="email"
+                  textContentType="emailAddress"
+                  returnKeyType="next"
+                  blurOnSubmit={false}
+                  onSubmitEditing={() => passwordInputRef.current?.focus()}
+                  accessibilityLabel={t('emailLabel')}
+                  error={Boolean(emailError)}
+                  left={
+                    <TextInput.Icon
+                      icon="email-outline"
+                      color={tokens.textSecondary}
+                      forceTextInputFocus={false}
+                    />
+                  }
+                  style={[styles.input, { backgroundColor: tokens.inputBg }]}
+                  outlineStyle={styles.inputOutline}
+                  textColor={tokens.text}
+                  outlineColor={tokens.borderInput}
+                  activeOutlineColor={tokens.primary}
+                  disabled={loading}
+                />
+                {emailError ? (
+                  <HelperText
+                    type="error"
+                    visible
+                    padding="none"
+                    style={[styles.helperText, { color: tokens.error }]}
+                    accessibilityLiveRegion="polite"
+                  >
+                    {emailError}
+                  </HelperText>
+                ) : null}
+              </View>
+
+              {/* Password Field */}
+              <View style={styles.fieldGroup}>
+                <Text
+                  nativeID="login-password-label"
+                  style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}
+                >
+                  {t('passwordLabel')}
+                </Text>
+                <TextInput
+                  ref={passwordInputRef}
+                  value={password}
+                  onChangeText={(text) => {
+                    setPassword(text);
+                    if (passwordError) setPasswordError(null);
+                    if (authError) clearError?.();
+                  }}
+                  mode="outlined"
+                  placeholder="••••••••"
+                  placeholderTextColor={tokens.textTertiary}
+                  secureTextEntry={!showPassword}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="current-password"
+                  textContentType="password"
+                  returnKeyType="done"
+                  onSubmitEditing={handleLogin}
+                  accessibilityLabel={t('passwordLabel')}
+                  error={Boolean(passwordError)}
+                  left={
+                    <TextInput.Icon
+                      icon="lock-outline"
+                      color={tokens.textSecondary}
+                      forceTextInputFocus={false}
+                    />
+                  }
+                  right={
+                    <TextInput.Icon
+                      icon={showPassword ? 'eye-off-outline' : 'eye-outline'}
+                      color={tokens.textSecondary}
+                      size={22}
+                      style={styles.iconTouchTarget}
+                      accessibilityLabel={
+                        showPassword ? t('hidePassword') : t('showPassword')
+                      }
+                      onPress={() => {
+                        feedbackService.selection();
+                        setShowPassword((prev) => !prev);
+                      }}
+                    />
+                  }
+                  style={[styles.input, { backgroundColor: tokens.inputBg }]}
+                  outlineStyle={styles.inputOutline}
+                  textColor={tokens.text}
+                  outlineColor={tokens.borderInput}
+                  activeOutlineColor={tokens.primary}
+                  disabled={loading}
+                />
+                {passwordError ? (
+                  <HelperText
+                    type="error"
+                    visible
+                    padding="none"
+                    style={[styles.helperText, { color: tokens.error }]}
+                    accessibilityLiveRegion="polite"
+                  >
+                    {passwordError}
+                  </HelperText>
+                ) : null}
+              </View>
+
+              {/* Forgot Password Link (>= 48dp touch target) */}
+              <Pressable
+                onPress={handleNavigateForgotPassword}
+                disabled={loading}
+                accessibilityRole="button"
+                accessibilityLabel={t('forgotPasswordTitle')}
+                accessibilityState={{ disabled: loading }}
+                style={({ pressed }) => [
+                  styles.forgotPasswordButton,
+                  pressed && styles.pressedOpacity,
+                ]}
+              >
+                <Text style={[TYPOGRAPHY.caption, { color: tokens.primary }]}>
+                  {t('forgotPasswordTitle')}
+                </Text>
+              </Pressable>
+
+              {/* Primary Submit Button */}
+              <Button
+                mode="contained"
+                onPress={handleLogin}
+                loading={loading}
+                disabled={loading}
+                buttonColor={tokens.primary}
+                textColor={tokens.onPrimary}
+                style={styles.submitButton}
+                contentStyle={styles.submitButtonContent}
+                labelStyle={[TYPOGRAPHY.subtitle, styles.submitButtonLabel]}
+                accessibilityLabel={t('loginBtn')}
+              >
+                {t('loginBtn')}
+              </Button>
+
+              {/* Register Link (>= 48dp touch target) */}
+              <View style={styles.footer}>
+                <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary }]}>
+                  {t('newHere')}
+                </Text>
+                <Pressable
+                  onPress={handleNavigateRegister}
+                  disabled={loading}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('registerTitle')}
+                  accessibilityState={{ disabled: loading }}
+                  style={({ pressed }) => [
+                    styles.footerLinkButton,
+                    pressed && styles.pressedOpacity,
+                  ]}
+                >
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.primary }]}>
+                    {t('registerTitle')}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
+
+      {/* Snackbar mounted OUTSIDE ScrollView so keyboard never obscures it */}
+      <Snackbar
+        visible={isSnackbarOpen && Boolean(activeSnackbarText)}
+        onDismiss={() => {
+          setSnackbarVisible(false);
+          setSnackbarMessage(null);
+          clearError?.();
+        }}
+        duration={4500}
+        accessibilityLiveRegion="polite"
+        wrapperStyle={styles.snackbarWrapper}
+        style={[
+          styles.snackbar,
+          {
+            backgroundColor: tokens.snackbarBg,
+            maxWidth: formMaxWidth,
+          },
+        ]}
+        theme={{
+          colors: {
+            inverseSurface: tokens.snackbarBg,
+            inverseOnSurface: tokens.snackbarText,
+            inversePrimary: tokens.primary,
+          },
+        }}
+      >
+        <Text
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+          accessibilityLiveRegion="polite"
         >
-          {errorMessage || authError || 'Une erreur est survenue.'}
-        </Snackbar>
-      </ScrollView>
-    </KeyboardAvoidingView>
+          {activeSnackbarText}
+        </Text>
+      </Snackbar>
+    </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+  },
   flexContainer: {
     flex: 1,
   },
   scrollContainer: {
     flexGrow: 1,
     justifyContent: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 32,
-    maxWidth: 440,
+    paddingTop: SPACING.md,
+  },
+  centeredColumn: {
     width: '100%',
     alignSelf: 'center',
   },
-  header: {
+  topBar: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
     alignItems: 'center',
-    marginBottom: 28,
+    marginBottom: SPACING.lg,
   },
-  logoBadge: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
+  languagePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    padding: 2,
+    minHeight: SPACING.touchMin,
+  },
+  languageSegment: {
+    minHeight: 44,
+    minWidth: SPACING.touchMin,
+    paddingHorizontal: SPACING.md,
+    borderRadius: RADII.pill,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 12,
-    borderWidth: 1.5,
-    shadowColor: '#0A84FF',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.25,
-    shadowRadius: 16,
-    elevation: 4,
   },
-  logoEmoji: {
-    fontSize: 42,
+  pressedOpacity: {
+    opacity: 0.72,
+  },
+  header: {
+    alignItems: 'center',
+    marginBottom: SPACING.xxl,
+  },
+  logoBadge: {
+    width: 68,
+    height: 68,
+    borderRadius: RADII.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACING.md,
+    borderWidth: 1,
   },
   appTitle: {
-    fontWeight: '900',
-    letterSpacing: -0.5,
-  },
-  subtitle: {
-    marginTop: 4,
     textAlign: 'center',
   },
-  glassCard: {
-    padding: 24,
-    borderRadius: 28,
+  subtitle: {
+    marginTop: SPACING.xs,
+    textAlign: 'center',
+    paddingHorizontal: SPACING.sm,
+  },
+  formCard: {
+    padding: SPACING.xxl,
+    borderRadius: RADII.lg,
     borderWidth: 1,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.15,
-    shadowRadius: 24,
-    elevation: 3,
+  },
+  fieldGroup: {
+    marginBottom: SPACING.lg,
+  },
+  fieldLabel: {
+    marginBottom: SPACING.sm,
   },
   input: {
-    marginBottom: 14,
-    backgroundColor: 'transparent',
+    fontSize: TYPOGRAPHY.body.fontSize,
   },
-  forgotPasswordContainer: {
+  inputOutline: {
+    borderRadius: RADII.md,
+  },
+  iconTouchTarget: {
+    width: SPACING.touchMin,
+    height: SPACING.touchMin,
+    margin: 0,
+  },
+  helperText: {
+    marginTop: SPACING.xs,
+    fontSize: TYPOGRAPHY.caption.fontSize,
+    lineHeight: TYPOGRAPHY.caption.lineHeight,
+  },
+  forgotPasswordButton: {
     alignSelf: 'flex-end',
-    marginBottom: 18,
-    paddingVertical: 4,
+    minHeight: SPACING.touchMin,
+    justifyContent: 'center',
+    paddingHorizontal: SPACING.sm,
+    marginBottom: SPACING.md,
+    borderRadius: RADII.sm,
   },
   submitButton: {
-    borderRadius: 20,
-    marginBottom: 16,
+    borderRadius: RADII.md,
+    marginBottom: SPACING.md,
   },
-  buttonContent: {
-    paddingVertical: 6,
+  submitButtonContent: {
+    minHeight: SPACING.touchMin,
+    paddingVertical: SPACING.xs,
+  },
+  submitButtonLabel: {
+    fontWeight: '700',
   },
   footer: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'center',
     alignItems: 'center',
-    marginTop: 6,
+    marginTop: SPACING.xs,
+    gap: SPACING.xs,
+  },
+  footerLinkButton: {
+    minHeight: SPACING.touchMin,
+    justifyContent: 'center',
+    paddingHorizontal: SPACING.sm,
+    borderRadius: RADII.sm,
+  },
+  snackbarWrapper: {
+    bottom: SPACING.sm,
+    left: 0,
+    right: 0,
+    zIndex: 9999,
+    alignItems: 'center',
+    paddingHorizontal: SPACING.md,
+  },
+  snackbar: {
+    borderRadius: RADII.md,
+    width: '100%',
+    alignSelf: 'center',
   },
 });
 

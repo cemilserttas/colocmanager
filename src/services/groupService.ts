@@ -17,16 +17,35 @@ import { auth, db } from '../../firebase.config';
 import { Group, GroupMember } from '../types';
 import { isDemoMode, mockStorage } from './mockStorage';
 import { notificationService } from './notificationService';
-import { removeFromRotation } from '../utils/rotation';
+import { addToRotation, removeFromRotation } from '../utils/rotation';
+import { sanitizeClientError } from '../utils/errorSanitizer';
+import { useLanguageStore } from '../store/useLanguageStore';
+
+function getLang(): 'fr' | 'en' {
+  return useLanguageStore.getState().language === 'en' ? 'en' : 'fr';
+}
 
 /**
- * Helper to race any promise against a timeout
+ * Races a promise against a timeout, throwing a retryable network timeout error if exceeded.
  */
-function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
-  ]);
+function withTimeoutOrThrow<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err: any = new Error('Network request timed out');
+      err.code = 'deadline-exceeded';
+      reject(err);
+    }, ms);
+
+    promise
+      .then((value) => {
+        clearTimeout(timer);
+        resolve(value);
+      })
+      .catch((error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+  });
 }
 
 /**
@@ -49,18 +68,44 @@ export function generateInviteCode(): string {
   return `${codeLetters}-${codeDigits}`;
 }
 
+/**
+ * Law of Postel (UX-26): Leniently normalizes user-entered invite codes.
+ * Examples:
+ *  - "abc1234"    -> "ABC-1234"
+ *  - "ABC 1234"   -> "ABC-1234"
+ *  - "abc-1234"   -> "ABC-1234"
+ *  - "  aBc_1234" -> "ABC-1234"
+ */
+export function normalizeInviteCode(raw: string): string {
+  const trimmed = (raw || '').trim().toUpperCase();
+  if (!trimmed) return '';
+
+  const compact = trimmed.replace(/[^A-Z0-9]/g, '');
+  if (/^[A-Z]{3}\d{4}$/.test(compact) || compact.length === 7) {
+    return `${compact.slice(0, 3)}-${compact.slice(3)}`;
+  }
+
+  return trimmed.replace(/[\s_]+/g, '-').replace(/-+/g, '-');
+}
+
 const groupSubscribers = new Set<(group: Group) => void>();
 const memberSubscribers = new Set<(members: GroupMember[]) => void>();
 
 /**
- * Group service handling group creation, membership management, invite codes, and real-time listeners.
+ * Group service handling group creation, membership management, invite codes,
+ * automatic rotation enrollment, and real-time listeners.
  */
 export const groupService = {
+  /**
+   * Creates a new flatshare group and registers the creator as admin.
+   * Respects user decision #4: does NOT auto-populate starter products or tasks.
+   */
   async createGroup(name: string, adminUid: string): Promise<Group> {
     if (isDemoMode()) {
+      const id = `group-${Date.now()}`;
       const newGroup: Group = {
-        id: `group-${Date.now()}`,
-        groupId: `group-${Date.now()}`,
+        id,
+        groupId: id,
         name: name.trim(),
         inviteCode: generateInviteCode(),
         adminUid,
@@ -122,7 +167,9 @@ export const groupService = {
             resolvedEmail = resolvedEmail || uData?.email || '';
             resolvedPhoto = resolvedPhoto || uData?.photoURL || null;
           }
-        } catch (_) {}
+        } catch {
+          // Non-blocking enrichment
+        }
       }
 
       const adminMember: GroupMember = {
@@ -142,22 +189,36 @@ export const groupService = {
       const userDocRef = doc(db, 'users', adminUid);
       batch.set(userDocRef, { groupId, updatedAt: now }, { merge: true });
 
-      await withTimeout(batch.commit(), 3500, null);
+      await withTimeoutOrThrow(batch.commit(), 5000);
 
       return newGroup;
-    } catch (error: any) {
-      console.error('Firebase error in createGroup:', error);
-      throw new Error(error?.message || 'Erreur lors de la création de la colocation.');
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to create flatshare.'
+            : 'Erreur lors de la création de la colocation.'
+        )
+      );
     }
   },
 
+  /**
+   * Joins an existing flatshare using a leniently normalized invite code (UX-26)
+   * and automatically appends the new member to active shopping & cleaning rotations.
+   */
   async joinGroup(inviteCode: string, userId: string): Promise<Group> {
+    const normalizedCode = normalizeInviteCode(inviteCode);
+
     if (isDemoMode()) {
       const group = await mockStorage.getGroup();
       const currentGroup = group || {
         id: 'group-1',
-        name: '🏠 Coloc des Champions',
-        inviteCode,
+        name: 'Coloc des Champions',
+        inviteCode: normalizedCode || generateInviteCode(),
         adminUid: 'user-me',
         memberCount: 1,
         createdAt: new Date().toISOString(),
@@ -179,6 +240,32 @@ export const groupService = {
         await mockStorage.setMembers(members);
         memberSubscribers.forEach((cb) => cb(members));
       }
+
+      // Auto-append joined user to active demo product & cleaning rotations
+      const products = await mockStorage.getProducts();
+      let prodChanged = false;
+      products.forEach((p) => {
+        if (p.isActive && Array.isArray(p.rotationOrder) && !p.rotationOrder.includes(userId)) {
+          p.rotationOrder = addToRotation(p.rotationOrder, userId);
+          prodChanged = true;
+        }
+      });
+      if (prodChanged) {
+        await mockStorage.setProducts(products);
+      }
+
+      const tasks = await mockStorage.getCleaning();
+      let taskChanged = false;
+      tasks.forEach((t) => {
+        if (t.isActive && Array.isArray(t.rotationOrder) && !t.rotationOrder.includes(userId)) {
+          t.rotationOrder = addToRotation(t.rotationOrder, userId);
+          taskChanged = true;
+        }
+      });
+      if (taskChanged) {
+        await mockStorage.setCleaning(tasks);
+      }
+
       const user = await mockStorage.getUser();
       if (user) {
         user.groupId = currentGroup.id;
@@ -187,11 +274,23 @@ export const groupService = {
       return currentGroup;
     }
 
+    const lang = getLang();
     try {
-      const sanitizedCode = inviteCode.trim().toUpperCase();
-      const group = await groupService.getGroupByInviteCode(sanitizedCode);
+      if (!normalizedCode) {
+        throw new Error(
+          lang === 'en'
+            ? 'Please enter an invite code.'
+            : "Veuillez saisir un code d'invitation."
+        );
+      }
+
+      const group = await groupService.getGroupByInviteCode(normalizedCode);
       if (!group) {
-        throw new Error("Code d'invitation invalide ou introuvable.");
+        throw new Error(
+          lang === 'en'
+            ? 'Invalid or unknown invite code.'
+            : "Code d'invitation invalide ou introuvable."
+        );
       }
 
       const groupId = group.id || (group as any).groupId;
@@ -214,7 +313,9 @@ export const groupService = {
             resolvedEmail = resolvedEmail || uData?.email || '';
             resolvedPhoto = resolvedPhoto || uData?.photoURL || null;
           }
-        } catch (_) {}
+        } catch {
+          // Non-blocking
+        }
       }
 
       const newMember: GroupMember = {
@@ -222,7 +323,7 @@ export const groupService = {
         userId,
         groupId,
         role: 'member',
-        orderIndex: (group.memberCount || 1),
+        orderIndex: group.memberCount || 1,
         joinedAt: now,
         displayName: resolvedName || 'Colocataire',
         email: resolvedEmail,
@@ -241,15 +342,72 @@ export const groupService = {
       const userDocRef = doc(db, 'users', userId);
       batch.set(userDocRef, { groupId, updatedAt: now }, { merge: true });
 
-      await withTimeout(batch.commit(), 3500, null);
+      await withTimeoutOrThrow(batch.commit(), 5000);
 
+      // Auto-append newly joined member to active products & cleaning tasks rotations
+      try {
+        const [prodSnap, taskSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'products'),
+              where('groupId', '==', groupId),
+              where('isActive', '==', true)
+            )
+          ),
+          getDocs(
+            query(
+              collection(db, 'cleaningTasks'),
+              where('groupId', '==', groupId),
+              where('isActive', '==', true)
+            )
+          ),
+        ]);
+
+        const rotationUpdates: Array<{ ref: any; rotationOrder: string[] }> = [];
+        prodSnap.docs.forEach((d) => {
+          const data = d.data();
+          const order = Array.isArray(data.rotationOrder) ? data.rotationOrder : [];
+          if (!order.includes(userId)) {
+            rotationUpdates.push({
+              ref: d.ref,
+              rotationOrder: addToRotation(order, userId),
+            });
+          }
+        });
+        taskSnap.docs.forEach((d) => {
+          const data = d.data();
+          const order = Array.isArray(data.rotationOrder) ? data.rotationOrder : [];
+          if (!order.includes(userId)) {
+            rotationUpdates.push({
+              ref: d.ref,
+              rotationOrder: addToRotation(order, userId),
+            });
+          }
+        });
+
+        for (let i = 0; i < rotationUpdates.length; i += 400) {
+          const rotBatch = writeBatch(db);
+          rotationUpdates.slice(i, i + 400).forEach((item) => {
+            rotBatch.update(item.ref, {
+              rotationOrder: item.rotationOrder,
+              updatedAt: now,
+            });
+          });
+          await rotBatch.commit();
+        }
+      } catch (rotErr) {
+        console.warn('Non-blocking rotation auto-enrollment warning:', rotErr);
+      }
+
+      // Notify group admin (never self-notify)
       if (group.adminUid && group.adminUid !== userId) {
+        const memberLabel = resolvedName || 'Un colocataire';
         notificationService
           .addNotificationToFirestore(
             group.adminUid,
             'member_joined',
             'Nouveau colocataire !',
-            `Un nouveau membre a rejoint la colocation "${group.name}".`,
+            `${memberLabel} a rejoint "${group.name}".`,
             groupId
           )
           .catch((e) => console.warn('Failed to notify admin of member join:', e));
@@ -259,9 +417,16 @@ export const groupService = {
         ...group,
         memberCount: (group.memberCount || 1) + 1,
       };
-    } catch (error: any) {
-      console.error('Firebase error in joinGroup:', error);
-      throw new Error(error?.message || "Impossible de rejoindre la colocation avec ce code.");
+    } catch (error: unknown) {
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to join the flatshare with this code.'
+            : 'Impossible de rejoindre la colocation avec ce code.'
+        )
+      );
     }
   },
 
@@ -270,15 +435,23 @@ export const groupService = {
       return await mockStorage.getGroup();
     }
     try {
-      const groupDocSnap = await withTimeout(
+      const groupDocSnap = await withTimeoutOrThrow(
         getDoc(doc(db, 'groups', groupId)),
-        2500,
-        null
+        4500
       );
-      if (!groupDocSnap || !groupDocSnap.exists()) return null;
+      if (!groupDocSnap.exists()) return null;
       return { id: groupDocSnap.id, ...groupDocSnap.data() } as Group;
-    } catch {
-      return null;
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to load flatshare details.'
+            : 'Erreur lors du chargement de la colocation.'
+        )
+      );
     }
   },
 
@@ -287,19 +460,29 @@ export const groupService = {
       return await mockStorage.getGroup();
     }
     try {
-      const sanitizedCode = code.trim().toUpperCase();
+      const normalizedCode = normalizeInviteCode(code);
+      if (!normalizedCode) return null;
+
       const q = query(
         collection(db, 'groups'),
-        where('inviteCode', '==', sanitizedCode),
+        where('inviteCode', '==', normalizedCode),
         limit(1)
       );
-      const querySnap = await withTimeout(getDocs(q), 3000, null);
-      if (!querySnap || querySnap.empty) return null;
+      const querySnap = await withTimeoutOrThrow(getDocs(q), 4500);
+      if (querySnap.empty) return null;
       const docSnap = querySnap.docs[0];
       return { id: docSnap.id, ...docSnap.data() } as Group;
-    } catch (err) {
-      console.warn('Error fetching group by invite code:', err);
-      return null;
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to verify invite code right now.'
+            : "Impossible de vérifier le code d'invitation pour le moment."
+        )
+      );
     }
   },
 
@@ -309,21 +492,32 @@ export const groupService = {
     }
     try {
       const membersRef = collection(db, 'groups', groupId, 'members');
-      const querySnap = await withTimeout(getDocs(membersRef), 2500, null);
-      if (!querySnap) return [];
-      return querySnap.docs.map((docSnap) => ({
-        id: docSnap.id,
-        ...docSnap.data(),
-      } as GroupMember));
-    } catch {
-      return [];
+      const querySnap = await withTimeoutOrThrow(getDocs(membersRef), 4500);
+      return querySnap.docs.map(
+        (docSnap) =>
+          ({
+            id: docSnap.id,
+            ...docSnap.data(),
+          } as GroupMember)
+      );
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to load roommates.'
+            : 'Erreur lors du chargement des colocataires.'
+        )
+      );
     }
   },
 
   /**
    * Finds the user's active flatshare.
-   * Uses direct document lookup on users/{userId} and fallback to groups where adminUid == userId.
-   * Completely avoids collectionGroup to guarantee instantaneous response without hanging.
+   * UX-26 fix: Distinguishes genuine no-group (`null`) from network/timeout errors (throws
+   * a sanitized retryable error so existing members are never mistakenly redirected to JoinCreateGroup).
    */
   async getUserGroup(
     userId: string
@@ -338,32 +532,36 @@ export const groupService = {
 
     try {
       // 1. Direct lookup on user doc
-      const userDocSnap = await withTimeout(
+      const userDocSnap = await withTimeoutOrThrow(
         getDoc(doc(db, 'users', userId)),
-        2000,
-        null
+        4500
       );
 
-      if (userDocSnap && userDocSnap.exists()) {
+      if (userDocSnap.exists()) {
         const userData = userDocSnap.data();
         if (userData?.groupId) {
           const group = await groupService.getGroup(userData.groupId);
           if (group) {
-            const memberDocSnap = await withTimeout(
-              getDoc(doc(db, 'groups', group.id, 'members', userId)),
-              1500,
-              null
-            );
-            const member: GroupMember = memberDocSnap && memberDocSnap.exists()
-              ? (memberDocSnap.data() as GroupMember)
-              : {
-                  id: userId,
-                  userId,
-                  groupId: group.id,
-                  role: group.adminUid === userId ? 'admin' : 'member',
-                  orderIndex: 0,
-                  joinedAt: group.createdAt,
-                };
+            let memberDocSnap = null;
+            try {
+              memberDocSnap = await withTimeoutOrThrow(
+                getDoc(doc(db, 'groups', group.id, 'members', userId)),
+                3000
+              );
+            } catch {
+              memberDocSnap = null;
+            }
+            const member: GroupMember =
+              memberDocSnap && memberDocSnap.exists()
+                ? (memberDocSnap.data() as GroupMember)
+                : {
+                    id: userId,
+                    userId,
+                    groupId: group.id,
+                    role: group.adminUid === userId ? 'admin' : 'member',
+                    orderIndex: 0,
+                    joinedAt: group.createdAt,
+                  };
             return { group, member };
           }
         }
@@ -375,8 +573,8 @@ export const groupService = {
         where('adminUid', '==', userId),
         limit(1)
       );
-      const adminSnap = await withTimeout(getDocs(adminQuery), 2000, null);
-      if (adminSnap && !adminSnap.empty) {
+      const adminSnap = await withTimeoutOrThrow(getDocs(adminQuery), 4500);
+      if (!adminSnap.empty) {
         const groupDoc = adminSnap.docs[0];
         const group = { id: groupDoc.id, ...groupDoc.data() } as Group;
 
@@ -394,10 +592,19 @@ export const groupService = {
         return { group, member };
       }
 
+      // Genuine no-group state
       return null;
-    } catch (err) {
-      console.warn('Error in getUserGroup:', err);
-      return null;
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to load your flatshare. Check your connection and try again.'
+            : 'Impossible de charger votre colocation. Vérifiez votre connexion et réessayez.'
+        )
+      );
     }
   },
 
@@ -408,7 +615,6 @@ export const groupService = {
       await mockStorage.setMembers(updated);
       memberSubscribers.forEach((cb) => cb(updated));
 
-      // Decrement group member count in demo mode
       const group = await mockStorage.getGroup();
       if (group && typeof group.memberCount === 'number' && group.memberCount > 1) {
         group.memberCount -= 1;
@@ -416,12 +622,15 @@ export const groupService = {
         groupSubscribers.forEach((cb) => cb(group));
       }
 
-      // Prune rotations in demo mode
       const products = await mockStorage.getProducts();
       let prodChanged = false;
       products.forEach((p) => {
         if (p.rotationOrder.includes(userId)) {
-          const { newOrder, newIndex } = removeFromRotation(p.rotationOrder, userId, p.currentTurnIndex);
+          const { newOrder, newIndex } = removeFromRotation(
+            p.rotationOrder,
+            userId,
+            p.currentTurnIndex
+          );
           p.rotationOrder = newOrder;
           p.currentTurnIndex = newIndex;
           prodChanged = true;
@@ -435,7 +644,11 @@ export const groupService = {
       let taskChanged = false;
       tasks.forEach((t) => {
         if (t.rotationOrder.includes(userId)) {
-          const { newOrder, newIndex } = removeFromRotation(t.rotationOrder, userId, t.currentTurnIndex);
+          const { newOrder, newIndex } = removeFromRotation(
+            t.rotationOrder,
+            userId,
+            t.currentTurnIndex
+          );
           t.rotationOrder = newOrder;
           t.currentTurnIndex = newIndex;
           taskChanged = true;
@@ -446,23 +659,20 @@ export const groupService = {
       }
       return;
     }
-    try {
-      const batch = writeBatch(db);
-      batch.delete(doc(db, 'groups', groupId, 'members', userId));
-      batch.update(doc(db, 'users', userId), { groupId: null });
-      batch.update(doc(db, 'groups', groupId), {
-        memberCount: increment(-1),
-        updatedAt: new Date().toISOString(),
-      });
-      await withTimeout(batch.commit(), 2500, null);
 
-      // Clean up rotations in products
+    try {
+      const now = new Date().toISOString();
+
+      // Prune rotations BEFORE deleting member doc (so self-leaving member still passes isMemberOfGroup)
       try {
-        const prodSnap = await getDocs(
-          query(collection(db, 'products'), where('groupId', '==', groupId))
-        );
-        const prodBatch = writeBatch(db);
-        let hasProdUpdates = false;
+        const [prodSnap, taskSnap] = await Promise.all([
+          getDocs(query(collection(db, 'products'), where('groupId', '==', groupId))),
+          getDocs(query(collection(db, 'cleaningTasks'), where('groupId', '==', groupId))),
+        ]);
+
+        const rotBatch = writeBatch(db);
+        let hasRotUpdates = false;
+
         prodSnap.docs.forEach((d) => {
           const data = d.data();
           if (Array.isArray(data.rotationOrder) && data.rotationOrder.includes(userId)) {
@@ -471,28 +681,15 @@ export const groupService = {
               userId,
               data.currentTurnIndex ?? 0
             );
-            prodBatch.update(d.ref, {
+            rotBatch.update(d.ref, {
               rotationOrder: newOrder,
               currentTurnIndex: newIndex,
-              updatedAt: new Date().toISOString(),
+              updatedAt: now,
             });
-            hasProdUpdates = true;
+            hasRotUpdates = true;
           }
         });
-        if (hasProdUpdates) {
-          await withTimeout(prodBatch.commit(), 2500, null);
-        }
-      } catch (e) {
-        console.warn('Error pruning products rotation:', e);
-      }
 
-      // Clean up rotations in cleaning tasks
-      try {
-        const taskSnap = await getDocs(
-          query(collection(db, 'cleaningTasks'), where('groupId', '==', groupId))
-        );
-        const taskBatch = writeBatch(db);
-        let hasTaskUpdates = false;
         taskSnap.docs.forEach((d) => {
           const data = d.data();
           if (Array.isArray(data.rotationOrder) && data.rotationOrder.includes(userId)) {
@@ -501,32 +698,54 @@ export const groupService = {
               userId,
               data.currentTurnIndex ?? 0
             );
-            taskBatch.update(d.ref, {
+            rotBatch.update(d.ref, {
               rotationOrder: newOrder,
               currentTurnIndex: newIndex,
-              updatedAt: new Date().toISOString(),
+              updatedAt: now,
             });
-            hasTaskUpdates = true;
+            hasRotUpdates = true;
           }
         });
-        if (hasTaskUpdates) {
-          await withTimeout(taskBatch.commit(), 2500, null);
+
+        if (hasRotUpdates) {
+          await withTimeoutOrThrow(rotBatch.commit(), 5000);
         }
       } catch (e) {
-        console.warn('Error pruning cleaning tasks rotation:', e);
+        console.warn('Error pruning rotations during removeMember:', e);
       }
 
-      notificationService
-        .addNotificationToFirestore(
-          userId,
-          'member_left',
-          'Départ de la colocation',
-          'Vous avez été retiré de la colocation.',
-          groupId
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'groups', groupId, 'members', userId));
+      batch.update(doc(db, 'users', userId), { groupId: null, updatedAt: now });
+      batch.update(doc(db, 'groups', groupId), {
+        memberCount: increment(-1),
+        updatedAt: now,
+      });
+      await withTimeoutOrThrow(batch.commit(), 5000);
+
+      // Never notify oneself when leaving voluntarily
+      if (auth.currentUser?.uid !== userId) {
+        notificationService
+          .addNotificationToFirestore(
+            userId,
+            'member_left',
+            'Départ de la colocation',
+            'Vous avez été retiré de la colocation.',
+            groupId
+          )
+          .catch((e) => console.warn('Failed to notify removed member:', e));
+      }
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to remove this roommate.'
+            : 'Erreur lors du retrait du membre.'
         )
-        .catch((e) => console.warn('Failed to notify removed member:', e));
-    } catch (error: any) {
-      console.warn('Firebase error in removeMember:', error);
+      );
     }
   },
 
@@ -552,39 +771,51 @@ export const groupService = {
       }
       return;
     }
+
     try {
+      const now = new Date().toISOString();
       const batch = writeBatch(db);
       const groupRef = doc(db, 'groups', groupId);
-      batch.update(groupRef, { adminUid: newAdminUid, updatedAt: new Date().toISOString() });
+      batch.update(groupRef, { adminUid: newAdminUid, updatedAt: now });
 
-      const membersSnap = await withTimeout(
+      const membersSnap = await withTimeoutOrThrow(
         getDocs(collection(db, 'groups', groupId, 'members')),
-        2500,
-        null
+        4500
       );
-      if (membersSnap) {
-        membersSnap.docs.forEach((docSnap) => {
-          const data = docSnap.data();
-          if (data.userId === newAdminUid || docSnap.id === newAdminUid) {
-            batch.update(docSnap.ref, { role: 'admin' });
-          } else if (data.role === 'admin') {
-            batch.update(docSnap.ref, { role: 'member' });
-          }
-        });
-      }
-      await withTimeout(batch.commit(), 3000, null);
 
-      notificationService
-        .addNotificationToFirestore(
-          newAdminUid,
-          'admin_transfer',
-          'Rôle administrateur',
-          'Vous êtes désormais le nouvel administrateur de la colocation.',
-          groupId
+      membersSnap.docs.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (data.userId === newAdminUid || docSnap.id === newAdminUid) {
+          batch.update(docSnap.ref, { role: 'admin' });
+        } else if (data.role === 'admin') {
+          batch.update(docSnap.ref, { role: 'member' });
+        }
+      });
+
+      await withTimeoutOrThrow(batch.commit(), 5000);
+
+      if (auth.currentUser?.uid !== newAdminUid) {
+        notificationService
+          .addNotificationToFirestore(
+            newAdminUid,
+            'admin_transfer',
+            'Rôle administrateur',
+            'Vous êtes désormais le nouvel administrateur de la colocation.',
+            groupId
+          )
+          .catch((e) => console.warn('Failed to notify new admin:', e));
+      }
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to transfer administrator rights.'
+            : "Erreur lors du transfert des droits d'administrateur."
         )
-        .catch((e) => console.warn('Failed to notify new admin:', e));
-    } catch (error: any) {
-      console.warn('Firebase error in transferAdmin:', error);
+      );
     }
   },
 
@@ -599,18 +830,27 @@ export const groupService = {
       }
       return newCode;
     }
+
     try {
-      await withTimeout(
+      await withTimeoutOrThrow(
         updateDoc(doc(db, 'groups', groupId), {
           inviteCode: newCode,
           updatedAt: new Date().toISOString(),
         }),
-        2500,
-        null
+        4500
       );
       return newCode;
-    } catch {
-      return newCode;
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to regenerate invite code.'
+            : "Erreur lors de la régénération du code d'invitation."
+        )
+      );
     }
   },
 
@@ -620,9 +860,18 @@ export const groupService = {
       return;
     }
     try {
-      await withTimeout(deleteDoc(doc(db, 'groups', groupId)), 2500, null);
-    } catch (error: any) {
-      console.warn('Firebase error in deleteGroup:', error);
+      await withTimeoutOrThrow(deleteDoc(doc(db, 'groups', groupId)), 4500);
+    } catch (error: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          error,
+          lang,
+          lang === 'en'
+            ? 'Unable to delete flatshare.'
+            : 'Erreur lors de la suppression de la colocation.'
+        )
+      );
     }
   },
 
@@ -660,7 +909,11 @@ export const groupService = {
     return onSnapshot(
       collection(db, 'groups', groupId, 'members'),
       (snapshot) => {
-        callback(snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() } as GroupMember)));
+        callback(
+          snapshot.docs.map(
+            (docSnap) => ({ id: docSnap.id, ...docSnap.data() } as GroupMember)
+          )
+        );
       },
       (err) => {
         console.warn('subscribeToMembers error:', err);

@@ -7,6 +7,12 @@ export interface NotificationPreferences {
   cleaningReminders: boolean;
   adminUpdates: boolean;
   groupUpdates: boolean;
+  /** Whether quiet hours suppress push notifications during the configured window */
+  quietHoursEnabled?: boolean;
+  /** Quiet hours start time in 24h HH:MM format (default: '22:00') */
+  quietHoursStart?: string;
+  /** Quiet hours end time in 24h HH:MM format (default: '08:00') */
+  quietHoursEnd?: string;
 }
 
 /**

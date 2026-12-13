@@ -102,6 +102,7 @@ async function runTests() {
   if (manifest.scope !== '/') throw new Error('manifest scope must be "/"');
   if (manifest.id !== '/') throw new Error('manifest id must be "/"');
   if (manifest.display !== 'standalone') throw new Error('manifest display must be "standalone"');
+  if (manifest.orientation !== 'any') throw new Error('manifest orientation must be "any" (EAA / WCAG 1.3.4)');
   if (!Array.isArray(manifest.icons) || manifest.icons.length === 0) throw new Error('manifest icons array missing');
 
   manifest.icons.forEach((icon) => {
@@ -137,7 +138,25 @@ async function runTests() {
     }
     console.log(`  ✓ Verified tag/script present: "${tag.slice(0, 45)}..."`);
   });
-  console.log('✓ OK: index.html has complete iOS standalone meta tags and click interceptor.');
+
+  // 2b. 2026 EAA / WCAG 2.2 AA accessibility & warm-light/dark pre-paint invariants
+  assert(
+    !/user-scalable\s*=\s*no/i.test(indexHtml),
+    'index.html must NOT disable pinch zoom with user-scalable=no (WCAG 1.4.4 / EAA)'
+  );
+  assert(
+    !/maximum-scale\s*=\s*1(?:\.0)?\b/i.test(indexHtml),
+    'index.html must NOT cap zoom with maximum-scale=1 (WCAG 1.4.4 / EAA)'
+  );
+  assert(
+    indexHtml.includes('<html lang="fr">'),
+    'index.html must declare <html lang="fr"> (WCAG 3.1.1)'
+  );
+  assert(
+    indexHtml.includes(':focus-visible'),
+    'index.html must define high-contrast :focus-visible outline styles (WCAG 2.4.7 / 2.4.13)'
+  );
+  console.log('✓ OK: index.html has complete iOS standalone meta tags, click interceptor, unlocked zoom, <html lang="fr">, and :focus-visible.');
 
   // 3. Verify public/sw.js (lifecycle + tag deduplication)
   console.log('\n[3] Checking public/sw.js');
@@ -155,7 +174,31 @@ async function runTests() {
     /tag\s*:\s*tag/.test(swJs) && swJs.includes('showNotification(title, options)'),
     'sw.js must pass derived tag into showNotification options for foreground/background deduplication'
   );
-  console.log('✓ OK: sw.js has complete lifecycle, notificationclick handling, and tag deduplication.');
+  assert(
+    swJs.includes('resolveNotificationTargetUrl') &&
+      swJs.includes("'/shopping/'") &&
+      swJs.includes("'/cleaning/'") &&
+      swJs.includes("'/members'") &&
+      swJs.includes("type: 'NAVIGATE'"),
+    'sw.js must resolve deep-link URLs on notificationclick and dispatch NAVIGATE postMessage'
+  );
+
+  // Execute sw.js resolveNotificationTargetUrl in an isolated sandbox to verify deep-link routing
+  const swContext = {
+    location: { origin: 'https://colocmanager.vercel.app' },
+    addEventListener: () => {},
+  };
+  const resolveSwUrl = new Function(
+    'self',
+    `${swJs}\nreturn resolveNotificationTargetUrl;`
+  )(swContext);
+  assert.strictEqual(resolveSwUrl({ url: '/shopping/p42' }), '/shopping/p42');
+  assert.strictEqual(resolveSwUrl({ type: 'purchase_turn', referenceId: 'prod-1' }), '/shopping/prod-1');
+  assert.strictEqual(resolveSwUrl({ type: 'cleaning_turn', referenceId: 'task-9' }), '/cleaning/task-9');
+  assert.strictEqual(resolveSwUrl({ type: 'member_joined', referenceId: 'grp-1' }), '/members');
+  assert.strictEqual(resolveSwUrl({ type: 'inventory' }), '/inventory');
+  assert.strictEqual(resolveSwUrl({ url: 'https://evil.example.com/phish' }), '/');
+  console.log('✓ OK: sw.js has complete lifecycle, deep-link notificationclick routing, and tag deduplication.');
 
   // 4. Verify Web Push serverless handler, security & Vercel API routing
   console.log('\n[4] Checking api/send-push.js & Vercel API routing');
@@ -420,7 +463,157 @@ async function runTests() {
   );
   console.log('✓ OK: Client notificationService.ts aligns with /api/send-push Bearer auth, keepalive, tag, and expiredEndpoints cleanup.');
 
-  console.log('\nALL PWA, WEB PUSH & SECURITY VERIFICATION TESTS PASSED WITH 100% SUCCESS!');
+  // 8. Verify app.json 2026 EAA / Orientation / Predictive Back invariants
+  console.log('\n[8] Checking app.json orientation, adaptive appearance & predictive back');
+  const appJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'app.json'), 'utf8'));
+  assert.strictEqual(
+    appJson.expo?.orientation,
+    'default',
+    'app.json expo.orientation must be "default" (no portrait lock, WCAG 1.3.4)'
+  );
+  assert.strictEqual(
+    appJson.expo?.userInterfaceStyle,
+    'automatic',
+    'app.json expo.userInterfaceStyle must be "automatic"'
+  );
+  assert.strictEqual(
+    appJson.expo?.android?.predictiveBackGestureEnabled,
+    true,
+    'app.json expo.android.predictiveBackGestureEnabled must be true'
+  );
+  console.log('✓ OK: app.json unlocks orientation ("default"), sets automatic theme, and enables Android predictiveBackGestureEnabled.');
+
+  // 9. Verify src/theme/tokens.ts Liquid Glass iOS 27 & WCAG 2.2 AA / APCA contrast invariants
+  console.log('\n[9] Checking src/theme/tokens.ts Liquid Glass iOS 27 & WCAG 2.2 AA contrast');
+  const tokensModule = loadTsModule('src/theme/tokens.ts', {
+    'react-native': { Platform: { OS: 'web' } },
+    'react-native-paper': { MD3DarkTheme: { colors: {} }, MD3LightTheme: { colors: {} } },
+    '@react-navigation/native': { DarkTheme: { colors: {} }, DefaultTheme: { colors: {} } },
+  });
+
+  const { LIGHT_TOKENS, DARK_TOKENS, getGlassChromeStyle } = tokensModule;
+
+  // Decision #2 palette & solid content layer invariants
+  assert.strictEqual(LIGHT_TOKENS.bg, '#F2ECE2', 'LIGHT_TOKENS.bg must be warm alabaster #F2ECE2');
+  assert.strictEqual(DARK_TOKENS.bg, '#121212', 'DARK_TOKENS.bg must be anti-halation #121212');
+  for (const [modeName, tok] of [
+    ['LIGHT', LIGHT_TOKENS],
+    ['DARK', DARK_TOKENS],
+  ]) {
+    assert.strictEqual(
+      tok.card,
+      tok.surfaceCard,
+      `${modeName} tokens must enforce card === surfaceCard (solid content cards)`
+    );
+    assert.strictEqual(
+      tok.cardSolid,
+      tok.surfaceCard,
+      `${modeName} tokens must enforce cardSolid === surfaceCard`
+    );
+    assert(
+      /^#[0-9A-Fa-f]{6}$/.test(tok.surfaceCard) && /^#[0-9A-Fa-f]{6}$/.test(tok.surfaceElevated),
+      `${modeName} content surfaces must be 100% opaque 6-digit hex colors`
+    );
+    const reducedStyle = getGlassChromeStyle(tok, true);
+    assert.strictEqual(
+      reducedStyle.backgroundColor,
+      tok.surfaceElevated,
+      `${modeName} getGlassChromeStyle with reduceTransparency=true must fall back to solid surfaceElevated`
+    );
+  }
+
+  // Real WCAG 2.2 AA contrast verification on all core semantic pairs
+  const hexToRgb = (hex) => {
+    const clean = hex.replace('#', '');
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  };
+  const relativeLuminance = (hex) => {
+    const [r, g, b] = hexToRgb(hex).map((v) => {
+      const s = v / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = relativeLuminance(fg);
+    const l2 = relativeLuminance(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  for (const [modeName, tok] of [
+    ['LIGHT', LIGHT_TOKENS],
+    ['DARK', DARK_TOKENS],
+  ]) {
+    const pairs = [
+      ['text / bg', tok.text, tok.bg, 4.5],
+      ['text / surfaceCard', tok.text, tok.surfaceCard, 4.5],
+      ['textSecondary / surfaceCard', tok.textSecondary, tok.surfaceCard, 4.5],
+      ['textTertiary / surfaceCard', tok.textTertiary, tok.surfaceCard, 4.5],
+      ['onPrimary / primary', tok.onPrimary, tok.primary, 4.5],
+      ['onSuccess / success', tok.onSuccess, tok.success, 4.5],
+      ['onWarning / warning', tok.onWarning, tok.warning, 4.5],
+      ['onError / error', tok.onError, tok.error, 4.5],
+      ['primary / primarySoft', tok.primary, tok.primarySoft, 4.5],
+      ['success / successSoft', tok.success, tok.successSoft, 4.5],
+      ['warning / warningSoft', tok.warning, tok.warningSoft, 4.5],
+      ['error / errorSoft', tok.error, tok.errorSoft, 4.5],
+      ['adminGoldText / adminGoldBg', tok.adminGoldText, tok.adminGoldBg, 4.5],
+      ['snackbarText / snackbarBg', tok.snackbarText, tok.snackbarBg, 4.5],
+      ['borderInput / inputBg', tok.borderInput, tok.inputBg, 3.0],
+      ['borderInput / surfaceCard', tok.borderInput, tok.surfaceCard, 3.0],
+    ];
+    for (const [label, fg, bg, minRatio] of pairs) {
+      const ratio = contrastRatio(fg, bg);
+      assert(
+        ratio >= minRatio,
+        `WCAG 2.2 AA contrast failure in ${modeName} (${label}: ${fg} on ${bg}) -> ${ratio.toFixed(2)}:1 < ${minRatio}:1`
+      );
+    }
+  }
+  console.log('✓ OK: tokens.ts enforces #F2ECE2/#121212, card===surfaceCard, Reduce Transparency fallback, and 32/32 WCAG 2.2 AA contrast pairs.');
+
+  // 10. Verify 2026 Architecture Decisions (#3 4-tab Courses, #4 strict Auth/Group, UX-07 no cold OS prompt)
+  console.log('\n[10] Checking 2026 Decisions (#3 4-tab Courses, #4 no demo/starter-pack, UX-07 priming)');
+  const mainTabsSrc = fs.readFileSync(path.join(ROOT, 'src/navigation/MainTabs.tsx'), 'utf8');
+  const registeredTabs = [...mainTabsSrc.matchAll(/<Tab\.Screen\s+name="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepStrictEqual(
+    registeredTabs,
+    ['Dashboard', 'Shopping', 'Cleaning', 'Profile'],
+    `MainTabs must expose exactly 4 tabs (Decision #3), got: ${registeredTabs.join(', ')}`
+  );
+
+  const loginSrc = fs.readFileSync(path.join(ROOT, 'src/screens/auth/LoginScreen.tsx'), 'utf8');
+  assert(
+    !/essayer sans compte|mode d[ée]mo|signInDemo/i.test(loginSrc),
+    'LoginScreen.tsx must NOT expose a demo/guest login button (Decision #4)'
+  );
+
+  const joinCreateSrc = fs.readFileSync(
+    path.join(ROOT, 'src/screens/group/JoinCreateGroupScreen.tsx'),
+    'utf8'
+  );
+  const groupServiceSrc = fs.readFileSync(path.join(ROOT, 'src/services/groupService.ts'), 'utf8');
+  assert(
+    !/starterPack|starter_pack|populateStarter/i.test(joinCreateSrc) &&
+      !/starterPack|starter_pack|populateStarter/i.test(groupServiceSrc),
+    'Group creation must NOT auto-populate starter products or tasks (Decision #4)'
+  );
+
+  const useNotifSrc = fs.readFileSync(path.join(ROOT, 'src/hooks/useNotifications.ts'), 'utf8');
+  const effects = useNotifSrc.match(/useEffect\([\s\S]*?\n  \}, \[[^\]]*\]\);/g) || [];
+  for (const effectBlock of effects) {
+    assert(
+      !/requestPermissions|registerForNotifications/.test(effectBlock),
+      'useNotifications.ts must NOT trigger OS permission requests inside useEffect on mount (UX-07)'
+    );
+  }
+  console.log('✓ OK: 4-tab unified Courses, Decision #4 (no demo/starter-pack), and UX-07 (no cold permission prompt) verified.');
+
+  console.log('\nALL PWA, WEB PUSH, ACCESSIBILITY, LIQUID GLASS & SECURITY VERIFICATION TESTS PASSED WITH 100% SUCCESS!');
 }
 
 runTests().catch((err) => {

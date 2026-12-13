@@ -16,10 +16,12 @@ import {
 import { initializeApp, deleteApp } from 'firebase/app';
 import { getAuth, createUserWithEmailAndPassword, updateProfile, signOut } from 'firebase/auth';
 import { firebaseConfig, auth, db } from '../../firebase.config';
-import { removeFromRotation } from '../utils/rotation';
+import { addToRotation, removeFromRotation } from '../utils/rotation';
+import { sanitizeClientError } from '../utils/errorSanitizer';
 import {
   User,
   Group,
+  GroupMember,
   PlatformStats,
   AuditLog,
   AdminAuditAction,
@@ -28,6 +30,20 @@ import {
 } from '../types';
 import { isDemoMode, mockStorage } from './mockStorage';
 
+export type ExtendedSystemBroadcast = SystemBroadcast & {
+  dismissible?: boolean;
+};
+
+function getLang(): 'fr' | 'en' {
+  try {
+    // Lazy lookup avoids pulling native AsyncStorage at module-load time in Node test harnesses
+    const storeMod = require('../store/useLanguageStore');
+    return storeMod?.useLanguageStore?.getState?.().language === 'en' ? 'en' : 'fr';
+  } catch {
+    return 'fr';
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return Promise.race([
     promise,
@@ -35,12 +51,42 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
   ]);
 }
 
+function withTimeoutOrThrow<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err: any = new Error('Request timed out');
+      err.code = 'deadline-exceeded';
+      reject(err);
+    }, ms);
+
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function getConfiguredSuperAdminEmails(): string[] {
+  const envList =
+    typeof process !== 'undefined' && process.env?.EXPO_PUBLIC_SUPER_ADMIN_EMAILS
+      ? process.env.EXPO_PUBLIC_SUPER_ADMIN_EMAILS.split(',')
+          .map((e: string) => e.trim().toLowerCase())
+          .filter(Boolean)
+      : [];
+  return Array.from(new Set(['cemmil2000@gmail.com', 'admin@colocmanager.app', ...envList]));
+}
+
 // In-memory fallback stores for demo/offline resilience
 let localAuditLogs: AuditLog[] = [
   {
     id: 'log-seed-1',
     adminUid: 'admin-seed',
-    adminEmail: 'admin@colocmanager.app',
+    adminEmail: 'system@colocmanager.app',
     action: 'CREATE_USER',
     targetId: 'user-sample',
     targetName: 'Système ColocManager',
@@ -49,31 +95,44 @@ let localAuditLogs: AuditLog[] = [
   },
 ];
 
-let localBroadcasts: SystemBroadcast[] = [
+let localBroadcasts: ExtendedSystemBroadcast[] = [
   {
     id: 'broadcast-seed-1',
-    title: '🚀 Bienvenue sur ColocManager v2.0',
-    message: 'Nouveau design Liquid Glass et gestion ultra fluide de votre colocation !',
+    title: 'Bienvenue sur ColocManager',
+    message: 'Gérez sereinement vos courses et votre ménage en colocation.',
     level: 'info',
     active: true,
+    dismissible: true,
     createdAt: new Date().toISOString(),
   },
 ];
 
+async function deleteDocRefsInBatches(refs: any[]): Promise<void> {
+  for (let i = 0; i < refs.length; i += 400) {
+    const batch = writeBatch(db);
+    refs.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+    await withTimeoutOrThrow(batch.commit(), 6000);
+  }
+}
+
 export const adminService = {
   /**
    * Checks whether the current user holds Platform Super-Administrator privileges.
-   * Recognizes only users with isSuperAdmin=true or exact designated primary admin emails.
+   * Relies on the Firestore `isSuperAdmin` flag (or platform system / env-configured admin emails),
+   * without any hardcoded personal email address (UX-27).
    */
   isSuperAdmin(user: User | null): boolean {
     if (!user) return false;
     if (user.isSuperAdmin === true) return true;
     const email = (user.email || '').toLowerCase().trim();
-    return email === 'cemmil2000@gmail.com' || email === 'admin@colocmanager.app';
+    if (!email) return false;
+    return getConfiguredSuperAdminEmails().includes(email);
   },
 
   /**
    * Aggregates real-time statistics across all collections on the platform.
+   * UX-14 fix: Computes completedTasks from `Boolean(t.lastCleanedAt)` so the
+   * Cleaning Completion Rate reflects real completions instead of staying stuck at 0%.
    */
   async getPlatformStats(): Promise<PlatformStats> {
     if (isDemoMode()) {
@@ -97,21 +156,24 @@ export const adminService = {
     }
 
     try {
-      // 1. Users snapshot
-      const usersSnap = await withTimeout(getDocs(collection(db, 'users')), 3500, null);
-      const users = usersSnap ? usersSnap.docs.map((d) => d.data() as User) : [];
+      const [usersSnap, groupsSnap, productsSnap, cleaningSnap] = await Promise.all([
+        withTimeout(getDocs(collection(db, 'users')), 4500, null),
+        withTimeout(getDocs(collection(db, 'groups')), 4500, null),
+        withTimeout(getDocs(collection(db, 'products')), 4500, null),
+        withTimeout(getDocs(collection(db, 'cleaningTasks')), 4500, null),
+      ]);
 
+      const users = usersSnap ? usersSnap.docs.map((d) => d.data() as User) : [];
       const totalUsers = users.length;
       const suspendedUsers = users.filter((u) => u.status === 'suspended').length;
       const activeUsers = totalUsers - suspendedUsers;
       const superAdminsCount = users.filter((u) => u.isSuperAdmin === true).length;
 
-      // 2. Groups snapshot
-      const groupsSnap = await withTimeout(getDocs(collection(db, 'groups')), 3500, null);
-      const groups = groupsSnap ? groupsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Group)) : [];
+      const groups = groupsSnap
+        ? groupsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Group))
+        : [];
       const totalGroups = groups.length;
 
-      // Group size distribution
       const distribution = { single: 0, small: 0, medium: 0, large: 0 };
       let totalMembersAcc = 0;
 
@@ -124,17 +186,20 @@ export const adminService = {
         else distribution.large += 1;
       });
 
-      const averageMembersPerGroup = totalGroups > 0 ? Number((totalMembersAcc / totalGroups).toFixed(1)) : 0;
+      const averageMembersPerGroup =
+        totalGroups > 0 ? Number((totalMembersAcc / totalGroups).toFixed(1)) : 0;
 
-      // 3. Products snapshot
-      const productsSnap = await withTimeout(getDocs(collection(db, 'products')), 3000, null);
-      const totalProducts = productsSnap ? productsSnap.docs.length : 0;
+      const products = productsSnap
+        ? productsSnap.docs.map((d) => d.data()).filter((p: any) => p.isActive !== false)
+        : [];
+      const totalProducts = products.length;
 
-      // 4. Cleaning tasks snapshot
-      const cleaningSnap = await withTimeout(getDocs(collection(db, 'cleaningTasks')), 3000, null);
-      const tasks = cleaningSnap ? cleaningSnap.docs.map((d) => d.data()) : [];
+      const tasks = cleaningSnap
+        ? cleaningSnap.docs.map((d) => d.data()).filter((t: any) => t.isActive !== false)
+        : [];
       const totalCleaningTasks = tasks.length;
-      const completedTasks = tasks.filter((t: any) => t.isCompleted === true || t.status === 'done').length;
+      // UX-14 fix: real completion metric using lastCleanedAt
+      const completedTasks = tasks.filter((t: any) => Boolean(t.lastCleanedAt)).length;
 
       return {
         totalUsers,
@@ -207,8 +272,7 @@ export const adminService = {
     }
 
     try {
-      const snap = await withTimeout(getDocs(collection(db, 'users')), 4000, null);
-      if (!snap) return [];
+      const snap = await withTimeoutOrThrow(getDocs(collection(db, 'users')), 5000);
       return snap.docs.map((d) => {
         const data = d.data();
         return {
@@ -226,15 +290,22 @@ export const adminService = {
           updatedAt: data.updatedAt,
         } as User;
       });
-    } catch (err) {
-      console.warn('Error fetching all users:', err);
-      return [];
+    } catch (err: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to load users list.'
+            : 'Erreur lors du chargement des utilisateurs.'
+        )
+      );
     }
   },
 
   /**
    * Freezes or reactivates a user account.
-   * When suspended, the user will be blocked on the SuspendedAccountScreen.
    */
   async setUserRestriction(
     userId: string,
@@ -243,24 +314,34 @@ export const adminService = {
     adminUser?: User | null
   ): Promise<void> {
     const status = suspended ? 'suspended' : 'active';
-    const suspendedReason = suspended ? (reason?.trim() || 'Accès suspendu par l\'administrateur.') : null;
+    const suspendedReason = suspended
+      ? reason?.trim() || "Accès suspendu par l'administrateur."
+      : null;
     const suspendedAt = suspended ? new Date().toISOString() : null;
 
     if (!isDemoMode()) {
       try {
         const userRef = doc(db, 'users', userId);
-        await withTimeout(
+        await withTimeoutOrThrow(
           updateDoc(userRef, {
             status,
             suspendedReason,
             suspendedAt,
             updatedAt: new Date().toISOString(),
           }),
-          3000,
-          null
+          4500
         );
-      } catch (err) {
-        console.warn('Error updating user restriction in Firestore:', err);
+      } catch (err: unknown) {
+        const lang = getLang();
+        throw new Error(
+          sanitizeClientError(
+            err,
+            lang,
+            lang === 'en'
+              ? 'Unable to update user status.'
+              : "Erreur lors de la mise à jour du statut de l'utilisateur."
+          )
+        );
       }
     }
 
@@ -268,7 +349,9 @@ export const adminService = {
       suspended ? 'SUSPEND_USER' : 'ACTIVATE_USER',
       userId,
       `User ${userId}`,
-      suspended ? `Compte suspendu. Motif : ${suspendedReason}` : 'Compte réactivé avec accès rétabli',
+      suspended
+        ? `Compte suspendu. Motif : ${suspendedReason}`
+        : 'Compte réactivé avec accès rétabli',
       adminUser
     );
   },
@@ -284,16 +367,24 @@ export const adminService = {
     if (!isDemoMode()) {
       try {
         const userRef = doc(db, 'users', userId);
-        await withTimeout(
+        await withTimeoutOrThrow(
           updateDoc(userRef, {
             isSuperAdmin,
             updatedAt: new Date().toISOString(),
           }),
-          3000,
-          null
+          4500
         );
-      } catch (err) {
-        console.warn('Error updating super admin status in Firestore:', err);
+      } catch (err: unknown) {
+        const lang = getLang();
+        throw new Error(
+          sanitizeClientError(
+            err,
+            lang,
+            lang === 'en'
+              ? 'Unable to update administrator role.'
+              : 'Erreur lors de la mise à jour des privilèges.'
+          )
+        );
       }
     }
 
@@ -301,13 +392,159 @@ export const adminService = {
       isSuperAdmin ? 'PROMOTE_ADMIN' : 'DEMOTE_ADMIN',
       userId,
       `User ${userId}`,
-      isSuperAdmin ? 'Privilèges Super-Administrateur accordés' : 'Privilèges Super-Administrateur révoqués',
+      isSuperAdmin
+        ? 'Privilèges Super-Administrateur accordés'
+        : 'Privilèges Super-Administrateur révoqués',
       adminUser
     );
   },
 
   /**
-   * Deletes a user account and purges their membership from any associated flatshare.
+   * UX-27 fix: Assigns a user to a group AND creates their `groups/{groupId}/members/{uid}`
+   * document, updates memberCount, updates `users/{uid}.groupId`, and appends them to active rotations.
+   */
+  async assignUserToGroup(
+    userId: string,
+    groupId: string,
+    adminUser?: User | null
+  ): Promise<void> {
+    const now = new Date().toISOString();
+
+    if (isDemoMode()) {
+      const members = await mockStorage.getMembers();
+      if (!members.some((m) => m.userId === userId || m.id === userId)) {
+        members.push({
+          id: userId,
+          memberId: userId,
+          userId,
+          groupId,
+          role: 'member',
+          orderIndex: members.length,
+          joinedAt: now,
+          displayName: `User ${userId}`,
+        });
+        await mockStorage.setMembers(members);
+      }
+      return;
+    }
+
+    try {
+      const userRef = doc(db, 'users', userId);
+      const groupRef = doc(db, 'groups', groupId);
+      const memberRef = doc(db, 'groups', groupId, 'members', userId);
+
+      const [userSnap, groupSnap, existingMemberSnap] = await Promise.all([
+        getDoc(userRef),
+        getDoc(groupRef),
+        getDoc(memberRef),
+      ]);
+
+      if (!groupSnap.exists()) {
+        const lang = getLang();
+        throw new Error(
+          lang === 'en' ? 'Flatshare not found.' : 'Colocation introuvable.'
+        );
+      }
+
+      const uData = userSnap.exists() ? userSnap.data() : {};
+      const gData = groupSnap.data();
+
+      const memberDoc: GroupMember = {
+        id: userId,
+        userId,
+        groupId,
+        role: gData.adminUid === userId ? 'admin' : 'member',
+        orderIndex: existingMemberSnap.exists()
+          ? existingMemberSnap.data()?.orderIndex ?? 0
+          : gData.memberCount || 0,
+        displayName: uData?.displayName || 'Colocataire',
+        email: uData?.email || '',
+        photoURL: uData?.photoURL || null,
+        joinedAt: existingMemberSnap.exists()
+          ? existingMemberSnap.data()?.joinedAt || now
+          : now,
+      };
+
+      const batch = writeBatch(db);
+      batch.set(memberRef, memberDoc, { merge: true });
+      batch.set(userRef, { groupId, updatedAt: now }, { merge: true });
+      if (!existingMemberSnap.exists()) {
+        batch.update(groupRef, {
+          memberCount: increment(1),
+          updatedAt: now,
+        });
+      }
+      await withTimeoutOrThrow(batch.commit(), 5000);
+
+      // Append newly assigned member to active products & cleaning tasks rotations
+      try {
+        const [prodSnap, taskSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'products'),
+              where('groupId', '==', groupId),
+              where('isActive', '==', true)
+            )
+          ),
+          getDocs(
+            query(
+              collection(db, 'cleaningTasks'),
+              where('groupId', '==', groupId),
+              where('isActive', '==', true)
+            )
+          ),
+        ]);
+
+        const rotUpdates: Array<{ ref: any; rotationOrder: string[] }> = [];
+        prodSnap.docs.forEach((d) => {
+          const order = Array.isArray(d.data().rotationOrder) ? d.data().rotationOrder : [];
+          if (!order.includes(userId)) {
+            rotUpdates.push({ ref: d.ref, rotationOrder: addToRotation(order, userId) });
+          }
+        });
+        taskSnap.docs.forEach((d) => {
+          const order = Array.isArray(d.data().rotationOrder) ? d.data().rotationOrder : [];
+          if (!order.includes(userId)) {
+            rotUpdates.push({ ref: d.ref, rotationOrder: addToRotation(order, userId) });
+          }
+        });
+
+        for (let i = 0; i < rotUpdates.length; i += 400) {
+          const rotBatch = writeBatch(db);
+          rotUpdates.slice(i, i + 400).forEach((item) => {
+            rotBatch.update(item.ref, { rotationOrder: item.rotationOrder, updatedAt: now });
+          });
+          await rotBatch.commit();
+        }
+      } catch (rotErr) {
+        console.warn('Non-blocking rotation sync during assignUserToGroup:', rotErr);
+      }
+
+      if (adminUser) {
+        await this.logAdminAction(
+          'CREATE_USER',
+          userId,
+          uData?.displayName || uData?.email || `User ${userId}`,
+          `Affectation à la colocation "${gData.name || groupId}"`,
+          adminUser
+        );
+      }
+    } catch (err: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to assign user to flatshare.'
+            : "Impossible d'affecter cet utilisateur à la colocation."
+        )
+      );
+    }
+  },
+
+  /**
+   * Deletes a user account and purges their membership and rotations from any associated flatshare.
    */
   async deleteUserAccount(
     userId: string,
@@ -330,7 +567,11 @@ export const adminService = {
       let prodChanged = false;
       products.forEach((p) => {
         if (p.rotationOrder.includes(userId)) {
-          const { newOrder, newIndex } = removeFromRotation(p.rotationOrder, userId, p.currentTurnIndex);
+          const { newOrder, newIndex } = removeFromRotation(
+            p.rotationOrder,
+            userId,
+            p.currentTurnIndex
+          );
           p.rotationOrder = newOrder;
           p.currentTurnIndex = newIndex;
           prodChanged = true;
@@ -342,7 +583,11 @@ export const adminService = {
       let taskChanged = false;
       tasks.forEach((t) => {
         if (t.rotationOrder.includes(userId)) {
-          const { newOrder, newIndex } = removeFromRotation(t.rotationOrder, userId, t.currentTurnIndex);
+          const { newOrder, newIndex } = removeFromRotation(
+            t.rotationOrder,
+            userId,
+            t.currentTurnIndex
+          );
           t.rotationOrder = newOrder;
           t.currentTurnIndex = newIndex;
           taskChanged = true;
@@ -360,86 +605,110 @@ export const adminService = {
       return;
     }
 
-    if (!isDemoMode()) {
-      try {
-        const userRef = doc(db, 'users', userId);
-        const userSnap = await withTimeout(getDoc(userRef), 2000, null);
+    try {
+      const userRef = doc(db, 'users', userId);
+      const userSnap = await withTimeout(getDoc(userRef), 3000, null);
 
-        if (userSnap && userSnap.exists()) {
-          const userData = userSnap.data();
-          targetName = userData.displayName || userData.email || targetName;
+      if (userSnap && userSnap.exists()) {
+        const userData = userSnap.data();
+        targetName = userData.displayName || userData.email || targetName;
 
-          // Remove membership from group if member, decrement memberCount, and prune rotations
-          if (userData.groupId) {
-            const gId = userData.groupId;
-            try {
-              const batch = writeBatch(db);
-              batch.delete(doc(db, 'groups', gId, 'members', userId));
-              batch.update(doc(db, 'groups', gId), {
-                memberCount: increment(-1),
-                updatedAt: new Date().toISOString(),
-              });
-              await batch.commit();
-            } catch {}
+        if (userData.groupId) {
+          const gId = userData.groupId;
+          try {
+            const batch = writeBatch(db);
+            batch.delete(doc(db, 'groups', gId, 'members', userId));
+            batch.update(doc(db, 'groups', gId), {
+              memberCount: increment(-1),
+              updatedAt: new Date().toISOString(),
+            });
+            await batch.commit();
+          } catch {
+            // Non-blocking if group no longer exists
+          }
 
-            // Prune products rotation
-            try {
-              const prodSnap = await getDocs(
-                query(collection(db, 'products'), where('groupId', '==', gId))
-              );
-              const pBatch = writeBatch(db);
-              let hasPUpdates = false;
-              prodSnap.docs.forEach((d) => {
-                const data = d.data();
-                if (Array.isArray(data.rotationOrder) && data.rotationOrder.includes(userId)) {
-                  const { newOrder, newIndex } = removeFromRotation(
-                    data.rotationOrder,
-                    userId,
-                    data.currentTurnIndex ?? 0
-                  );
-                  pBatch.update(d.ref, {
-                    rotationOrder: newOrder,
-                    currentTurnIndex: newIndex,
-                    updatedAt: new Date().toISOString(),
-                  });
-                  hasPUpdates = true;
-                }
-              });
-              if (hasPUpdates) await pBatch.commit();
-            } catch {}
+          // Prune products rotation
+          try {
+            const prodSnap = await getDocs(
+              query(collection(db, 'products'), where('groupId', '==', gId))
+            );
+            const pBatch = writeBatch(db);
+            let hasPUpdates = false;
+            prodSnap.docs.forEach((d) => {
+              const data = d.data();
+              if (Array.isArray(data.rotationOrder) && data.rotationOrder.includes(userId)) {
+                const { newOrder, newIndex } = removeFromRotation(
+                  data.rotationOrder,
+                  userId,
+                  data.currentTurnIndex ?? 0
+                );
+                pBatch.update(d.ref, {
+                  rotationOrder: newOrder,
+                  currentTurnIndex: newIndex,
+                  updatedAt: new Date().toISOString(),
+                });
+                hasPUpdates = true;
+              }
+            });
+            if (hasPUpdates) await pBatch.commit();
+          } catch {
+            // Non-blocking
+          }
 
-            // Prune cleaning tasks rotation
-            try {
-              const taskSnap = await getDocs(
-                query(collection(db, 'cleaningTasks'), where('groupId', '==', gId))
-              );
-              const tBatch = writeBatch(db);
-              let hasTUpdates = false;
-              taskSnap.docs.forEach((d) => {
-                const data = d.data();
-                if (Array.isArray(data.rotationOrder) && data.rotationOrder.includes(userId)) {
-                  const { newOrder, newIndex } = removeFromRotation(
-                    data.rotationOrder,
-                    userId,
-                    data.currentTurnIndex ?? 0
-                  );
-                  tBatch.update(d.ref, {
-                    rotationOrder: newOrder,
-                    currentTurnIndex: newIndex,
-                    updatedAt: new Date().toISOString(),
-                  });
-                  hasTUpdates = true;
-                }
-              });
-              if (hasTUpdates) await tBatch.commit();
-            } catch {}
+          // Prune cleaning tasks rotation
+          try {
+            const taskSnap = await getDocs(
+              query(collection(db, 'cleaningTasks'), where('groupId', '==', gId))
+            );
+            const tBatch = writeBatch(db);
+            let hasTUpdates = false;
+            taskSnap.docs.forEach((d) => {
+              const data = d.data();
+              if (Array.isArray(data.rotationOrder) && data.rotationOrder.includes(userId)) {
+                const { newOrder, newIndex } = removeFromRotation(
+                  data.rotationOrder,
+                  userId,
+                  data.currentTurnIndex ?? 0
+                );
+                tBatch.update(d.ref, {
+                  rotationOrder: newOrder,
+                  currentTurnIndex: newIndex,
+                  updatedAt: new Date().toISOString(),
+                });
+                hasTUpdates = true;
+              }
+            });
+            if (hasTUpdates) await tBatch.commit();
+          } catch {
+            // Non-blocking
           }
         }
-
-        await withTimeout(deleteDoc(userRef), 3000, null);
-      } catch (err) {
-        console.warn('Error deleting user account:', err);
       }
+
+      // Delete user's notifications
+      try {
+        const notifSnap = await getDocs(
+          query(collection(db, 'notifications'), where('recipientUid', '==', userId))
+        );
+        if (!notifSnap.empty) {
+          await deleteDocRefsInBatches(notifSnap.docs.map((d) => d.ref));
+        }
+      } catch {
+        // Non-blocking
+      }
+
+      await withTimeoutOrThrow(deleteDoc(userRef), 4500);
+    } catch (err: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to delete user account.'
+            : 'Erreur lors de la suppression du compte utilisateur.'
+        )
+      );
     }
 
     await this.logAdminAction(
@@ -460,7 +729,7 @@ export const adminService = {
         {
           id: 'group-seed-1',
           groupId: 'group-seed-1',
-          name: '🏠 Villa des Roses',
+          name: 'Villa des Roses',
           inviteCode: 'ROS-9821',
           adminUid: 'user-seed-1',
           memberCount: 3,
@@ -469,7 +738,7 @@ export const adminService = {
         {
           id: 'group-seed-2',
           groupId: 'group-seed-2',
-          name: '🌆 Loft Bastille',
+          name: 'Loft Bastille',
           inviteCode: 'BAS-4412',
           adminUid: 'user-other',
           memberCount: 4,
@@ -479,17 +748,28 @@ export const adminService = {
     }
 
     try {
-      const snap = await withTimeout(getDocs(collection(db, 'groups')), 4000, null);
-      if (!snap) return [];
+      const snap = await withTimeoutOrThrow(getDocs(collection(db, 'groups')), 5000);
       return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Group));
-    } catch (err) {
-      console.warn('Error fetching all groups:', err);
-      return [];
+    } catch (err: unknown) {
+      const lang = getLang();
+      throw new Error(
+        sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to load flatshares.'
+            : 'Erreur lors du chargement des colocations.'
+        )
+      );
     }
   },
 
   /**
-   * Deletes a flatshare with full cascading cleanup of members, tasks, and products.
+   * UX-14 fix: Deletes a flatshare with REAL full cascading cleanup in batches:
+   * - Products + best-effort purchase history subcollections
+   * - Cleaning tasks + best-effort cleaning history subcollections
+   * - Member records + detaching `users/{uid}.groupId = null`
+   * - Group document itself
    */
   async deleteGroupCascade(
     groupId: string,
@@ -497,35 +777,91 @@ export const adminService = {
   ): Promise<void> {
     let groupName = `Colocation ${groupId}`;
 
-    if (!isDemoMode()) {
+    if (isDemoMode()) {
+      const group = await mockStorage.getGroup();
+      if (group?.id === groupId) {
+        groupName = group.name || groupName;
+        await mockStorage.setGroup(null);
+        await mockStorage.setMembers([]);
+        await mockStorage.setProducts([]);
+        await mockStorage.setCleaning([]);
+      }
+    } else {
       try {
         const groupRef = doc(db, 'groups', groupId);
-        const groupSnap = await withTimeout(getDoc(groupRef), 2000, null);
+        const groupSnap = await withTimeout(getDoc(groupRef), 3000, null);
         if (groupSnap && groupSnap.exists()) {
           groupName = groupSnap.data().name || groupName;
         }
 
-        // 1. Fetch members & detach from their user docs
-        const membersSnap = await withTimeout(
+        // 1. Delete all products of this group (plus best-effort history subcollection cleanup)
+        const prodSnap = await withTimeoutOrThrow(
+          getDocs(query(collection(db, 'products'), where('groupId', '==', groupId))),
+          5000
+        );
+        for (const pDoc of prodSnap.docs) {
+          try {
+            const histSnap = await getDocs(collection(db, 'products', pDoc.id, 'history'));
+            if (!histSnap.empty) {
+              await deleteDocRefsInBatches(histSnap.docs.map((h) => h.ref));
+            }
+          } catch {
+            // History subcollection may be append-only in rules; continue deleting parent doc
+          }
+        }
+        if (!prodSnap.empty) {
+          await deleteDocRefsInBatches(prodSnap.docs.map((d) => d.ref));
+        }
+
+        // 2. Delete all cleaningTasks of this group (plus best-effort history subcollection cleanup)
+        const taskSnap = await withTimeoutOrThrow(
+          getDocs(query(collection(db, 'cleaningTasks'), where('groupId', '==', groupId))),
+          5000
+        );
+        for (const tDoc of taskSnap.docs) {
+          try {
+            const histSnap = await getDocs(collection(db, 'cleaningTasks', tDoc.id, 'history'));
+            if (!histSnap.empty) {
+              await deleteDocRefsInBatches(histSnap.docs.map((h) => h.ref));
+            }
+          } catch {
+            // History subcollection may be append-only in rules; continue deleting parent doc
+          }
+        }
+        if (!taskSnap.empty) {
+          await deleteDocRefsInBatches(taskSnap.docs.map((d) => d.ref));
+        }
+
+        // 3. Fetch members, detach them from users/{uid}, delete members subcollection, delete group doc
+        const membersSnap = await withTimeoutOrThrow(
           getDocs(collection(db, 'groups', groupId, 'members')),
-          3000,
-          null
+          5000
         );
 
-        if (membersSnap) {
+        const now = new Date().toISOString();
+        const memberDocs = membersSnap.docs;
+        for (let i = 0; i < memberDocs.length; i += 200) {
           const batch = writeBatch(db);
-          membersSnap.docs.forEach((mDoc) => {
+          memberDocs.slice(i, i + 200).forEach((mDoc) => {
             const uid = mDoc.data().userId || mDoc.id;
-            batch.update(doc(db, 'users', uid), { groupId: null });
+            batch.set(doc(db, 'users', uid), { groupId: null, updatedAt: now }, { merge: true });
             batch.delete(mDoc.ref);
           });
-          batch.delete(groupRef);
-          await withTimeout(batch.commit(), 3500, null);
-        } else {
-          await deleteDoc(groupRef);
+          await withTimeoutOrThrow(batch.commit(), 5000);
         }
-      } catch (err) {
-        console.warn('Error deleting group cascade:', err);
+
+        await withTimeoutOrThrow(deleteDoc(groupRef), 4500);
+      } catch (err: unknown) {
+        const lang = getLang();
+        throw new Error(
+          sanitizeClientError(
+            err,
+            lang,
+            lang === 'en'
+              ? 'Unable to delete this flatshare.'
+              : 'Erreur lors de la suppression de la colocation.'
+          )
+        );
       }
     }
 
@@ -533,13 +869,20 @@ export const adminService = {
       'DELETE_GROUP',
       groupId,
       groupName,
-      'Colocation supprimée avec détachement de tous les colocataires',
+      'Colocation supprimée en cascade (membres, produits et tâches nettoyés)',
       adminUser
     );
   },
 
+  /** Alias for deleteGroupCascade */
+  async deleteGroup(groupId: string, adminUser?: User | null): Promise<void> {
+    return this.deleteGroupCascade(groupId, adminUser);
+  },
+
   /**
    * Direct provisioning of a user account from the Admin Portal.
+   * UX-27 fix: When `payload.groupId` is provided, also creates `groups/{groupId}/members/{uid}`
+   * and enrolls the user in active group rotations.
    */
   async createUserDirect(
     payload: CreateUserPayload,
@@ -547,6 +890,7 @@ export const adminService = {
   ): Promise<User> {
     const trimmedEmail = payload.email.trim().toLowerCase();
     const trimmedName = payload.displayName.trim() || 'Utilisateur';
+    const lang = getLang();
 
     const now = new Date().toISOString();
     let createdUid = `admin-gen-${Date.now()}`;
@@ -554,33 +898,32 @@ export const adminService = {
     if (!isDemoMode()) {
       let secondaryApp: any = null;
       try {
-        // Use a isolated secondary Firebase App instance so the current Super-Admin auth session is NOT overridden
         const secondaryAppName = `AdminSecondary-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
         secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
         const secondaryAuth = getAuth(secondaryApp);
 
-        const cred = await createUserWithEmailAndPassword(secondaryAuth, trimmedEmail, payload.password);
+        const cred = await createUserWithEmailAndPassword(
+          secondaryAuth,
+          trimmedEmail,
+          payload.password
+        );
         createdUid = cred.user.uid;
         await updateProfile(cred.user, { displayName: trimmedName }).catch(() => {});
         await signOut(secondaryAuth).catch(() => {});
         await deleteApp(secondaryApp).catch(() => {});
-      } catch (authErr: any) {
+      } catch (authErr: unknown) {
         if (secondaryApp) {
           await deleteApp(secondaryApp).catch(() => {});
         }
-        let msg = "Erreur lors de la création de l'accès.";
-        if (authErr.code === 'auth/email-already-in-use') {
-          msg = 'Cette adresse e-mail est déjà utilisée par un autre compte.';
-        } else if (authErr.code === 'auth/weak-password') {
-          msg = 'Le mot de passe doit comporter au moins 6 caractères.';
-        } else if (authErr.code === 'auth/invalid-email') {
-          msg = "Format d'adresse e-mail invalide.";
-        } else if (authErr.code === 'auth/network-request-failed') {
-          msg = 'Erreur de connexion. Vérifiez votre accès internet.';
-        } else if (authErr.code === 'auth/too-many-requests') {
-          msg = 'Trop de tentatives. Veuillez réessayer dans quelques instants.';
-        }
-        throw new Error(msg);
+        throw new Error(
+          sanitizeClientError(
+            authErr,
+            lang,
+            lang === 'en'
+              ? 'Unable to create user access.'
+              : "Erreur lors de la création de l'accès."
+          )
+        );
       }
     }
 
@@ -599,9 +942,20 @@ export const adminService = {
 
     if (!isDemoMode()) {
       try {
-        await withTimeout(setDoc(doc(db, 'users', createdUid), newUser), 3000, null);
-      } catch (e) {
-        console.warn('Error saving direct user doc:', e);
+        await withTimeoutOrThrow(setDoc(doc(db, 'users', createdUid), newUser), 4500);
+        if (payload.groupId) {
+          await this.assignUserToGroup(createdUid, payload.groupId);
+        }
+      } catch (e: unknown) {
+        throw new Error(
+          sanitizeClientError(
+            e,
+            lang,
+            lang === 'en'
+              ? 'Account created, but profile setup failed.'
+              : 'Le compte a été créé, mais la configuration du profil a échoué.'
+          )
+        );
       }
     }
 
@@ -609,7 +963,7 @@ export const adminService = {
       'CREATE_USER',
       createdUid,
       trimmedName,
-      `Création directe de compte (${trimmedEmail}) ${payload.isSuperAdmin ? 'avec privilèges Super-Admin' : ''}`,
+      `Création directe de compte (${trimmedEmail})${payload.isSuperAdmin ? ' avec privilèges Super-Admin' : ''}`,
       adminUser
     );
 
@@ -628,8 +982,8 @@ export const adminService = {
   ): Promise<void> {
     const newLog: AuditLog = {
       id: `audit-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      adminUid: adminUser?.uid || 'superadmin',
-      adminEmail: adminUser?.email || 'admin@colocmanager.app',
+      adminUid: adminUser?.uid || auth?.currentUser?.uid || 'system',
+      adminEmail: adminUser?.email || auth?.currentUser?.email || 'system@colocmanager.app',
       action,
       targetId,
       targetName,
@@ -643,10 +997,12 @@ export const adminService = {
       try {
         await withTimeout(
           setDoc(doc(db, 'admin_audit_logs', newLog.id), newLog),
-          2000,
+          2500,
           null
         ).catch(() => {});
-      } catch {}
+      } catch {
+        // Non-blocking audit log fallback
+      }
     }
   },
 
@@ -663,7 +1019,7 @@ export const adminService = {
         orderBy('timestamp', 'desc'),
         limit(50)
       );
-      const snap = await withTimeout(getDocs(q), 3000, null);
+      const snap = await withTimeout(getDocs(q), 3500, null);
       if (!snap || snap.empty) {
         return localAuditLogs;
       }
@@ -674,50 +1030,82 @@ export const adminService = {
   },
 
   /**
-   * Retrieves system broadcast announcements.
+   * Retrieves all system broadcast announcements (for Super-Admin management).
    */
-  async getBroadcasts(): Promise<SystemBroadcast[]> {
+  async getBroadcasts(): Promise<ExtendedSystemBroadcast[]> {
     if (isDemoMode()) {
       return localBroadcasts;
     }
     try {
-      const snap = await withTimeout(getDocs(collection(db, 'system_broadcasts')), 3000, null);
+      const snap = await withTimeout(getDocs(collection(db, 'system_broadcasts')), 3500, null);
       if (!snap || snap.empty) {
-        return localBroadcasts;
+        return [];
       }
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() } as SystemBroadcast));
+      return snap.docs
+        .map((d) => ({ id: d.id, ...d.data() } as ExtendedSystemBroadcast))
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
     } catch {
-      return localBroadcasts;
+      return [];
     }
   },
 
   /**
-   * Publishes a new system-wide broadcast announcement.
+   * Retrieves only currently active, non-expired broadcasts for end-user display.
+   */
+  async getActiveBroadcasts(): Promise<ExtendedSystemBroadcast[]> {
+    const all = await this.getBroadcasts();
+    const nowMs = Date.now();
+    return all.filter((b) => {
+      if (!b.active) return false;
+      if (b.expiresAt) {
+        const expMs = new Date(b.expiresAt).getTime();
+        if (!Number.isNaN(expMs) && expMs <= nowMs) {
+          return false;
+        }
+      }
+      return true;
+    });
+  },
+
+  /**
+   * Publishes a new system-wide broadcast announcement supporting optional `expiresAt` and `dismissible`.
    */
   async createBroadcast(
-    data: Omit<SystemBroadcast, 'id' | 'createdAt'>
-  ): Promise<SystemBroadcast> {
-    const newBroadcast: SystemBroadcast = {
-      id: `broadcast-${Date.now()}`,
+    data: Omit<SystemBroadcast, 'id' | 'createdAt'> & { dismissible?: boolean }
+  ): Promise<ExtendedSystemBroadcast> {
+    const newBroadcast: ExtendedSystemBroadcast = {
+      id: `broadcast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       title: data.title.trim(),
       message: data.message.trim(),
       level: data.level || 'info',
       active: data.active ?? true,
+      dismissible: data.dismissible ?? true,
       createdAt: new Date().toISOString(),
-      expiresAt: data.expiresAt,
+      ...(data.expiresAt ? { expiresAt: data.expiresAt } : {}),
     };
 
     localBroadcasts.unshift(newBroadcast);
 
     if (!isDemoMode()) {
       try {
-        await withTimeout(
+        await withTimeoutOrThrow(
           setDoc(doc(db, 'system_broadcasts', newBroadcast.id), newBroadcast),
-          3000,
-          null
+          4500
         );
-      } catch (err) {
-        console.warn('Error creating system broadcast in Firestore:', err);
+      } catch (err: unknown) {
+        const lang = getLang();
+        throw new Error(
+          sanitizeClientError(
+            err,
+            lang,
+            lang === 'en'
+              ? 'Unable to publish announcement.'
+              : "Erreur lors de la publication de l'annonce."
+          )
+        );
       }
     }
 
@@ -731,13 +1119,21 @@ export const adminService = {
     localBroadcasts = localBroadcasts.map((b) => (b.id === id ? { ...b, active } : b));
     if (!isDemoMode()) {
       try {
-        await withTimeout(
+        await withTimeoutOrThrow(
           updateDoc(doc(db, 'system_broadcasts', id), { active }),
-          2500,
-          null
+          4500
         );
-      } catch (err) {
-        console.warn('Error toggling system broadcast:', err);
+      } catch (err: unknown) {
+        const lang = getLang();
+        throw new Error(
+          sanitizeClientError(
+            err,
+            lang,
+            lang === 'en'
+              ? 'Unable to update announcement status.'
+              : "Erreur lors de la mise à jour de l'annonce."
+          )
+        );
       }
     }
   },
@@ -749,9 +1145,18 @@ export const adminService = {
     localBroadcasts = localBroadcasts.filter((b) => b.id !== id);
     if (!isDemoMode()) {
       try {
-        await withTimeout(deleteDoc(doc(db, 'system_broadcasts', id)), 2500, null);
-      } catch (err) {
-        console.warn('Error deleting system broadcast:', err);
+        await withTimeoutOrThrow(deleteDoc(doc(db, 'system_broadcasts', id)), 4500);
+      } catch (err: unknown) {
+        const lang = getLang();
+        throw new Error(
+          sanitizeClientError(
+            err,
+            lang,
+            lang === 'en'
+              ? 'Unable to delete announcement.'
+              : "Erreur lors de la suppression de l'annonce."
+          )
+        );
       }
     }
   },

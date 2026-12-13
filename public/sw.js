@@ -6,9 +6,72 @@ self.addEventListener('activate', function(event) {
   event.waitUntil(self.clients.claim());
 });
 
+function resolveNotificationTargetUrl(data) {
+  if (!data || typeof data !== 'object') {
+    return '/';
+  }
+
+  if (typeof data.url === 'string' && data.url.trim()) {
+    const rawUrl = data.url.trim();
+    if (rawUrl.startsWith('/')) {
+      return rawUrl;
+    }
+    try {
+      const parsed = new URL(rawUrl, self.location.origin);
+      if (parsed.origin === self.location.origin) {
+        return parsed.pathname + parsed.search + parsed.hash;
+      }
+    } catch (e) {
+      // Ignore invalid URL and infer from type/referenceId below
+    }
+  }
+
+  const type = typeof data.type === 'string' ? data.type.trim().toLowerCase() : '';
+  const refId =
+    typeof data.referenceId === 'string' && data.referenceId.trim()
+      ? encodeURIComponent(data.referenceId.trim())
+      : '';
+
+  if (
+    type === 'shopping' ||
+    type === 'purchase_turn' ||
+    type === 'product_added' ||
+    type === 'restock' ||
+    type === 'restock_request' ||
+    type === 'shopping_reminder'
+  ) {
+    return refId ? '/shopping/' + refId : '/shopping';
+  }
+
+  if (type === 'inventory') {
+    return '/inventory';
+  }
+
+  if (
+    type === 'cleaning' ||
+    type === 'cleaning_turn' ||
+    type === 'cleaning_added' ||
+    type === 'cleaning_reminder'
+  ) {
+    return refId ? '/cleaning/' + refId : '/cleaning';
+  }
+
+  if (
+    type === 'group' ||
+    type === 'member_joined' ||
+    type === 'member_left' ||
+    type === 'admin_transfer' ||
+    type === 'admin'
+  ) {
+    return '/members';
+  }
+
+  return '/';
+}
+
 self.addEventListener('push', function(event) {
   let title = 'ColocManager';
-  let body = 'Nouvelle notification de votre colocation.';
+  let body = 'Nouvelle alerte · New update';
   let data = {};
   let icon = '/icon.png';
   let badge = '/icon.png';
@@ -53,19 +116,53 @@ self.addEventListener('push', function(event) {
 
 self.addEventListener('notificationclick', function(event) {
   event.notification.close();
+  const targetUrl = resolveNotificationTargetUrl(
+    event.notification ? event.notification.data : null
+  );
+
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function(clientList) {
       if (clientList.length > 0) {
-        let client = clientList[0];
+        let client = null;
         for (let i = 0; i < clientList.length; i++) {
-          if (clientList[i].focused) {
-            client = clientList[i];
+          const candidate = clientList[i];
+          if (candidate.focused) {
+            client = candidate;
             break;
           }
+          if (!client && candidate.url && candidate.url.indexOf(self.location.origin) === 0) {
+            client = candidate;
+          }
         }
-        return client.focus();
+        if (!client) {
+          client = clientList[0];
+        }
+
+        return client
+          .focus()
+          .then(function(focusedClient) {
+            const activeClient = focusedClient || client;
+            if (activeClient && typeof activeClient.postMessage === 'function') {
+              try {
+                activeClient.postMessage({ type: 'NAVIGATE', url: targetUrl });
+                return activeClient;
+              } catch (e) {
+                // Fall back to client.navigate below
+              }
+            }
+            if (activeClient && typeof activeClient.navigate === 'function') {
+              return activeClient.navigate(targetUrl);
+            }
+            return activeClient;
+          })
+          .catch(function() {
+            if (typeof client.navigate === 'function') {
+              return client.navigate(targetUrl);
+            }
+            return clients.openWindow(targetUrl);
+          });
       }
-      return clients.openWindow('/');
+      return clients.openWindow(targetUrl);
     })
   );
 });

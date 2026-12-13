@@ -1,28 +1,42 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   View,
   StyleSheet,
   ScrollView,
   TouchableOpacity,
+  KeyboardAvoidingView,
+  Platform,
+  Switch,
+  TextInput as RNTextInput,
 } from 'react-native';
 import {
   Text,
   TextInput,
   Button,
-  Switch,
   Snackbar,
+  HelperText,
 } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { Group, User } from '../../types';
 import { adminService } from '../../services/adminService';
 import { useAuth } from '../../hooks/useAuth';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
-import { soundService } from '../../services/soundService';
+import { useThemeStore } from '../../store/useThemeStore';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
+import { useLanguageStore } from '../../store/useLanguageStore';
+import {
+  useWindowSizeClass,
+  useBottomChromeInset,
+} from '../../hooks/useAdaptiveLayout';
+import { feedbackService } from '../../services/feedbackService';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
 
 interface AdminCreateAccessViewProps {
   groups: Group[];
   onUserCreated: () => void;
 }
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const AdminCreateAccessView: React.FC<AdminCreateAccessViewProps> = ({
   groups,
@@ -30,38 +44,73 @@ export const AdminCreateAccessView: React.FC<AdminCreateAccessViewProps> = ({
 }) => {
   const { user: currentUser } = useAuth();
   const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
+  const tokens = getThemeTokens(isDark);
+  const { t, language } = useLanguageStore();
+  const { horizontalPadding, formMaxWidth } = useWindowSizeClass();
+  const { snackbarBottom } = useBottomChromeInset({ includeTabBar: false });
 
+  const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [displayName, setDisplayName] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
 
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
   const [createdSummary, setCreatedSummary] = useState<{
     user: User;
     rawPass: string;
   } | null>(null);
 
-  const handleCreate = async () => {
-    soundService.playPopSound();
-    const trimmedEmail = email.trim();
-    const trimmedName = displayName.trim();
+  const emailRef = useRef<RNTextInput>(null);
+  const passwordRef = useRef<RNTextInput>(null);
 
-    if (!trimmedEmail || !password || !trimmedName) {
-      setErrorMessage('Veuillez renseigner le nom, l\'email et le mot de passe.');
-      return;
+  const handleCreate = async () => {
+    const trimmedName = displayName.trim();
+    const trimmedEmail = email.trim();
+
+    let hasError = false;
+    if (!trimmedName) {
+      setNameError(t('nameRequired'));
+      hasError = true;
+    } else {
+      setNameError(null);
     }
 
-    if (password.length < 6) {
-      setErrorMessage('Le mot de passe doit comporter au moins 6 caractères.');
+    if (!trimmedEmail) {
+      setEmailError(t('fieldRequired'));
+      hasError = true;
+    } else if (!EMAIL_REGEX.test(trimmedEmail)) {
+      setEmailError(t('invalidEmail'));
+      hasError = true;
+    } else {
+      setEmailError(null);
+    }
+
+    if (!password) {
+      setPasswordError(t('fieldRequired'));
+      hasError = true;
+    } else if (password.length < 6) {
+      setPasswordError(t('passwordMin6'));
+      hasError = true;
+    } else {
+      setPasswordError(null);
+    }
+
+    if (hasError) {
+      feedbackService.error();
+      setFormError(t('adminCreateRequiredFields'));
       return;
     }
 
     setLoading(true);
-    setErrorMessage(null);
+    setFormError(null);
 
     try {
       const newUser = await adminService.createUserDirect(
@@ -75,16 +124,19 @@ export const AdminCreateAccessView: React.FC<AdminCreateAccessViewProps> = ({
         currentUser
       );
 
-      soundService.playSuccessSound();
+      feedbackService.success();
       setCreatedSummary({ user: newUser, rawPass: password });
+      setDisplayName('');
       setEmail('');
       setPassword('');
-      setDisplayName('');
+      setShowPassword(false);
       setIsSuperAdmin(false);
       setSelectedGroupId(null);
+      setSnackbarMessage(t('adminCreateSuccessTitle'));
       onUserCreated();
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Erreur lors de la création de l\'accès.');
+    } catch (err: unknown) {
+      feedbackService.error();
+      setFormError(sanitizeClientError(err, language));
     } finally {
       setLoading(false);
     }
@@ -92,323 +144,649 @@ export const AdminCreateAccessView: React.FC<AdminCreateAccessViewProps> = ({
 
   const handleCopyAccessCard = async () => {
     if (!createdSummary) return;
-    soundService.playPopSound();
-    const text = `🎉 Bienvenue sur ColocManager !\n\nVoici vos accès direct :\n📧 Email : ${createdSummary.user.email}\n🔑 Mot de passe : ${createdSummary.rawPass}\n🌐 Accès : https://colocmanager.vercel.app/\n\nConnectez-vous dès maintenant !`;
-    await Clipboard.setStringAsync(text);
+    feedbackService.selection();
+    const roleLabel = createdSummary.user.isSuperAdmin
+      ? t('adminRoleSuper')
+      : t('adminRoleStandard');
+    const text = [
+      `ColocManager — ${t('adminCreateSuccessTitle')}`,
+      `${t('nameLabel')}: ${createdSummary.user.displayName}`,
+      `${t('emailLabel')}: ${createdSummary.user.email}`,
+      `${t('passwordLabel')}: ${createdSummary.rawPass}`,
+      `${t('adminRoleLabel')}: ${roleLabel}`,
+      'https://colocmanager.vercel.app/',
+    ].join('\n');
+
+    try {
+      await Clipboard.setStringAsync(text);
+      setSnackbarMessage(t('adminAccessCardCopied'));
+    } catch {
+      setSnackbarMessage(t('adminAccessCardCopied'));
+    }
   };
 
   return (
-    <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-      <View style={styles.contentWrapper}>
-        {/* Banner */}
-        <View
-          style={[
-            styles.banner,
-            {
-              backgroundColor: isDark ? 'rgba(10, 132, 255, 0.1)' : 'rgba(10, 132, 255, 0.08)',
-              borderColor: tokens.primary,
-            },
-          ]}
-        >
-          <Text style={{ fontSize: 24, marginRight: 10 }}>➕</Text>
-          <View style={{ flex: 1 }}>
-            <Text variant="titleMedium" style={{ fontWeight: '800', color: tokens.text }}>
-              Provisionnement d'Accès Direct
-            </Text>
-            <Text variant="bodySmall" style={{ color: tokens.textSecondary }}>
-              Créez un compte utilisateur et attribuez-lui des droits sans passer par le formulaire public.
-            </Text>
-          </View>
-        </View>
-
-        {/* Success Card with Credentials if created */}
-        {createdSummary && (
+    <KeyboardAvoidingView
+      style={styles.flex}
+      behavior={Platform.OS === 'ios' ? 'padding' : Platform.OS === 'android' ? 'height' : undefined}
+    >
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingHorizontal: horizontalPadding },
+        ]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={[styles.contentWrapper, { maxWidth: formMaxWidth }]}>
+          {/* Solid Header Banner */}
           <View
             style={[
-              styles.successCard,
+              styles.banner,
               {
-                backgroundColor: isDark ? 'rgba(52, 199, 89, 0.12)' : 'rgba(52, 199, 89, 0.1)',
-                borderColor: tokens.secondary,
+                backgroundColor: tokens.surfaceCard,
+                borderColor: tokens.borderSubtle,
+                borderLeftColor: tokens.primary,
               },
             ]}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
-              <Text style={{ fontSize: 22, marginRight: 8 }}>✅</Text>
-              <Text variant="titleMedium" style={{ fontWeight: '800', color: tokens.secondary }}>
-                Compte créé avec succès !
-              </Text>
-            </View>
-
-            <View style={styles.credsBox}>
-              <Text style={[styles.credLine, { color: tokens.text }]}>
-                👤 Nom : <Text style={{ fontWeight: '800' }}>{createdSummary.user.displayName}</Text>
-              </Text>
-              <Text style={[styles.credLine, { color: tokens.text }]}>
-                📧 Email : <Text style={{ fontWeight: '800' }}>{createdSummary.user.email}</Text>
-              </Text>
-              <Text style={[styles.credLine, { color: tokens.text }]}>
-                🔑 Mot de passe : <Text style={{ fontWeight: '800' }}>{createdSummary.rawPass}</Text>
-              </Text>
-              <Text style={[styles.credLine, { color: tokens.text }]}>
-                👑 Rôle :{' '}
-                <Text style={{ fontWeight: '800' }}>
-                  {createdSummary.user.isSuperAdmin ? 'Super-Administrateur' : 'Standard'}
-                </Text>
-              </Text>
-            </View>
-
-            <Button
-              mode="contained"
-              buttonColor={tokens.secondary}
-              textColor="#FFFFFF"
-              icon="content-copy"
-              onPress={handleCopyAccessCard}
-              style={{ marginTop: 12, borderRadius: 16 }}
-              labelStyle={{ fontWeight: '800' }}
+            <View
+              style={[styles.bannerIconBox, { backgroundColor: tokens.primarySoft }]}
+              importantForAccessibility="no-hide-descendants"
             >
-              Copier la fiche d'accès
-            </Button>
+              <MaterialCommunityIcons
+                name="account-plus-outline"
+                size={24}
+                color={tokens.primary}
+              />
+            </View>
+            <View style={styles.bannerTextCol}>
+              <Text
+                accessibilityRole="header"
+                style={[TYPOGRAPHY.title, { color: tokens.text }]}
+              >
+                {t('adminCreateTitle')}
+              </Text>
+              <Text
+                style={[
+                  TYPOGRAPHY.body,
+                  styles.bannerSub,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {t('adminCreateSub')}
+              </Text>
+            </View>
           </View>
-        )}
 
-        {/* Form Card */}
-        <View
-          style={[
-            styles.formCard,
-            {
-              backgroundColor: tokens.card,
-              borderColor: tokens.border,
-            },
-          ]}
-        >
-          <TextInput
-            label="Nom complet ou Pseudo"
-            value={displayName}
-            onChangeText={setDisplayName}
-            mode="outlined"
-            placeholder="ex: Thomas Martin"
-            style={styles.input}
-            textColor={tokens.text}
-            outlineColor={tokens.borderSubtle}
-            activeOutlineColor={tokens.primary}
-            disabled={loading}
-          />
-
-          <TextInput
-            label="Adresse e-mail"
-            value={email}
-            onChangeText={setEmail}
-            mode="outlined"
-            keyboardType="email-address"
-            autoCapitalize="none"
-            placeholder="ex: thomas@exemple.fr"
-            style={styles.input}
-            textColor={tokens.text}
-            outlineColor={tokens.borderSubtle}
-            activeOutlineColor={tokens.primary}
-            disabled={loading}
-          />
-
-          <TextInput
-            label="Mot de passe initial"
-            value={password}
-            onChangeText={setPassword}
-            mode="outlined"
-            placeholder="Minimum 6 caractères"
-            style={styles.input}
-            textColor={tokens.text}
-            outlineColor={tokens.borderSubtle}
-            activeOutlineColor={tokens.primary}
-            disabled={loading}
-          />
-
-          {/* SuperAdmin Toggle */}
-          <View
-            style={[
-              styles.toggleRow,
-              {
-                backgroundColor: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.03)',
-                borderColor: tokens.border,
-              },
-            ]}
-          >
-            <View style={{ flex: 1, marginRight: 12 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <Text style={{ fontSize: 16, marginRight: 6 }}>👑</Text>
-                <Text variant="titleSmall" style={{ fontWeight: '800', color: tokens.text }}>
-                  Droits Super-Administrateur
+          {/* Semantic Success Card (tokens.success / successSoft — UX-27 fix) */}
+          {createdSummary && (
+            <View
+              accessibilityLiveRegion="polite"
+              style={[
+                styles.successCard,
+                {
+                  backgroundColor: tokens.successSoft,
+                  borderColor: tokens.success,
+                },
+              ]}
+            >
+              <View style={styles.successHeader}>
+                <MaterialCommunityIcons
+                  name="check-circle-outline"
+                  size={24}
+                  color={tokens.success}
+                  importantForAccessibility="no"
+                />
+                <Text
+                  style={[TYPOGRAPHY.subtitle, { color: tokens.success, flex: 1 }]}
+                >
+                  {t('adminCreateSuccessTitle')}
                 </Text>
               </View>
-              <Text variant="bodySmall" style={{ color: tokens.textSecondary, marginTop: 2 }}>
-                Donne un accès complet au panneau de contrôle global de la plateforme.
-              </Text>
-            </View>
-            <Switch
-              value={isSuperAdmin}
-              onValueChange={(val) => {
-                soundService.playPopSound();
-                setIsSuperAdmin(val);
-              }}
-              color={tokens.adminGold}
-            />
-          </View>
 
-          {/* Group assignment selection */}
-          <View style={{ marginTop: 16 }}>
-            <Text variant="labelMedium" style={{ fontWeight: '800', color: tokens.textSecondary, marginBottom: 8 }}>
-              AFFECTER À UNE COLOCATION (OPTIONNEL)
-            </Text>
-
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexDirection: 'row' }}>
-              <TouchableOpacity
-                onPress={() => {
-                  soundService.playPopSound();
-                  setSelectedGroupId(null);
-                }}
+              <View
                 style={[
-                  styles.groupChip,
+                  styles.credsBox,
                   {
-                    backgroundColor: selectedGroupId === null ? tokens.primary : tokens.card,
-                    borderColor: selectedGroupId === null ? tokens.primary : tokens.border,
+                    backgroundColor: tokens.surfaceCard,
+                    borderColor: tokens.borderSubtle,
                   },
                 ]}
               >
-                <Text
-                  style={{
-                    fontWeight: '800',
-                    fontSize: 12,
-                    color: selectedGroupId === null ? '#FFFFFF' : tokens.text,
-                  }}
-                >
-                  Aucune (Onboarding)
+                <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+                  {t('nameLabel')}
+                  {language === 'en' ? ': ' : ' : '}
+                  <Text style={styles.boldText}>{createdSummary.user.displayName}</Text>
                 </Text>
-              </TouchableOpacity>
+                <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+                  {t('emailLabel')}
+                  {language === 'en' ? ': ' : ' : '}
+                  <Text style={styles.boldText}>{createdSummary.user.email}</Text>
+                </Text>
+                <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+                  {t('passwordLabel')}
+                  {language === 'en' ? ': ' : ' : '}
+                  <Text style={styles.boldText}>{createdSummary.rawPass}</Text>
+                </Text>
+                <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+                  {t('adminRoleLabel')}
+                  {language === 'en' ? ': ' : ' : '}
+                  <Text style={styles.boldText}>
+                    {createdSummary.user.isSuperAdmin
+                      ? t('adminRoleSuper')
+                      : t('adminRoleStandard')}
+                  </Text>
+                </Text>
+              </View>
 
-              {groups.map((g) => {
-                const isSelected = selectedGroupId === g.id;
-                return (
-                  <TouchableOpacity
-                    key={g.id}
-                    onPress={() => {
-                      soundService.playPopSound();
-                      setSelectedGroupId(g.id);
-                    }}
+              <Button
+                mode="contained"
+                buttonColor={tokens.success}
+                textColor={tokens.onSuccess}
+                icon="content-copy"
+                onPress={handleCopyAccessCard}
+                style={styles.copyCardBtn}
+                contentStyle={styles.touchBtnContent}
+                labelStyle={styles.buttonLabel}
+                accessibilityLabel={t('adminCopyAccessCard')}
+              >
+                {t('adminCopyAccessCard')}
+              </Button>
+            </View>
+          )}
+
+          {/* Solid Form Card */}
+          <View
+            style={[
+              styles.formCard,
+              {
+                backgroundColor: tokens.surfaceCard,
+                borderColor: tokens.borderSubtle,
+              },
+            ]}
+          >
+            {/* Full Name */}
+            <View style={styles.fieldGroup}>
+              <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+                {t('adminFullNameLabel')}
+              </Text>
+              <TextInput
+                value={displayName}
+                onChangeText={(val) => {
+                  setDisplayName(val);
+                  if (nameError) setNameError(null);
+                  if (formError) setFormError(null);
+                }}
+                mode="outlined"
+                placeholder={t('adminFullNamePlaceholder')}
+                autoComplete="name"
+                textContentType="name"
+                returnKeyType="next"
+                onSubmitEditing={() => emailRef.current?.focus()}
+                style={{ backgroundColor: tokens.inputBg }}
+                textColor={tokens.text}
+                outlineColor={tokens.borderInput}
+                activeOutlineColor={tokens.primary}
+                error={Boolean(nameError)}
+                disabled={loading}
+                accessibilityLabel={t('adminFullNameLabel')}
+              />
+              {nameError ? (
+                <HelperText type="error" visible>
+                  {nameError}
+                </HelperText>
+              ) : null}
+            </View>
+
+            {/* Email */}
+            <View style={styles.fieldGroup}>
+              <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+                {t('emailLabel')}
+              </Text>
+              <TextInput
+                ref={emailRef}
+                value={email}
+                onChangeText={(val) => {
+                  setEmail(val);
+                  if (emailError) setEmailError(null);
+                  if (formError) setFormError(null);
+                }}
+                mode="outlined"
+                keyboardType="email-address"
+                autoCapitalize="none"
+                autoComplete="email"
+                textContentType="emailAddress"
+                returnKeyType="next"
+                onSubmitEditing={() => passwordRef.current?.focus()}
+                placeholder={t('emailLabel')}
+                style={{ backgroundColor: tokens.inputBg }}
+                textColor={tokens.text}
+                outlineColor={tokens.borderInput}
+                activeOutlineColor={tokens.primary}
+                error={Boolean(emailError)}
+                disabled={loading}
+                accessibilityLabel={t('emailLabel')}
+              />
+              {emailError ? (
+                <HelperText type="error" visible>
+                  {emailError}
+                </HelperText>
+              ) : null}
+            </View>
+
+            {/* Password with secureTextEntry + 48x48 visibility toggle (UX-27 fix) */}
+            <View style={styles.fieldGroup}>
+              <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+                {t('adminInitialPasswordLabel')}
+              </Text>
+              <View style={styles.passwordRow}>
+                <TextInput
+                  ref={passwordRef}
+                  value={password}
+                  onChangeText={(val) => {
+                    setPassword(val);
+                    if (passwordError) setPasswordError(null);
+                    if (formError) setFormError(null);
+                  }}
+                  mode="outlined"
+                  secureTextEntry={!showPassword}
+                  autoComplete="password-new"
+                  textContentType="newPassword"
+                  returnKeyType="done"
+                  onSubmitEditing={handleCreate}
+                  placeholder={t('adminInitialPasswordPlaceholder')}
+                  style={[styles.passwordInput, { backgroundColor: tokens.inputBg }]}
+                  textColor={tokens.text}
+                  outlineColor={tokens.borderInput}
+                  activeOutlineColor={tokens.primary}
+                  error={Boolean(passwordError)}
+                  disabled={loading}
+                  accessibilityLabel={t('adminInitialPasswordLabel')}
+                />
+                <TouchableOpacity
+                  activeOpacity={0.75}
+                  disabled={loading}
+                  onPress={() => {
+                    feedbackService.selection();
+                    setShowPassword((prev) => !prev);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={showPassword ? t('hidePassword') : t('showPassword')}
+                  accessibilityState={{ selected: showPassword, disabled: loading }}
+                  style={[
+                    styles.passwordToggleBtn,
+                    {
+                      backgroundColor: tokens.bg,
+                      borderColor: tokens.borderInput,
+                    },
+                  ]}
+                >
+                  <MaterialCommunityIcons
+                    name={showPassword ? 'eye-off-outline' : 'eye-outline'}
+                    size={22}
+                    color={tokens.text}
+                    importantForAccessibility="no"
+                  />
+                </TouchableOpacity>
+              </View>
+              {passwordError ? (
+                <HelperText type="error" visible>
+                  {passwordError}
+                </HelperText>
+              ) : null}
+            </View>
+
+            {/* Super-Admin Toggle */}
+            <View
+              style={[
+                styles.toggleRow,
+                {
+                  backgroundColor: tokens.bg,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              <View style={styles.toggleTextCol}>
+                <View style={styles.toggleTitleRow}>
+                  <MaterialCommunityIcons
+                    name="crown-outline"
+                    size={18}
+                    color={tokens.adminGold}
+                    importantForAccessibility="no"
+                  />
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                    {t('adminGrantSuperAdmin')}
+                  </Text>
+                </View>
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    styles.toggleSub,
+                    { color: tokens.textSecondary },
+                  ]}
+                >
+                  {t('adminGrantSuperAdminSub')}
+                </Text>
+              </View>
+              <Switch
+                value={isSuperAdmin}
+                onValueChange={(val) => {
+                  feedbackService.selection();
+                  setIsSuperAdmin(val);
+                }}
+                disabled={loading}
+                accessibilityRole="switch"
+                accessibilityLabel={t('adminGrantSuperAdmin')}
+                accessibilityState={{ checked: isSuperAdmin, disabled: loading }}
+                thumbColor={isSuperAdmin ? tokens.adminGold : tokens.textTertiary}
+                trackColor={{ true: tokens.adminGoldBg, false: tokens.borderSubtle }}
+              />
+            </View>
+
+            {/* Group Assignment */}
+            <View style={styles.groupAssignBlock}>
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  styles.fieldLabel,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {t('adminAssignGroupLabel')}
+              </Text>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.groupChipsRow}
+              >
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  disabled={loading}
+                  onPress={() => {
+                    feedbackService.selection();
+                    setSelectedGroupId(null);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('adminAssignGroupNone')}
+                  accessibilityState={{ selected: selectedGroupId === null }}
+                  style={[
+                    styles.groupChip,
+                    {
+                      backgroundColor:
+                        selectedGroupId === null ? tokens.primary : tokens.bg,
+                      borderColor:
+                        selectedGroupId === null
+                          ? tokens.primary
+                          : tokens.borderSubtle,
+                    },
+                  ]}
+                >
+                  <Text
                     style={[
-                      styles.groupChip,
+                      TYPOGRAPHY.caption,
                       {
-                        backgroundColor: isSelected ? tokens.secondary : tokens.card,
-                        borderColor: isSelected ? tokens.secondary : tokens.border,
+                        color:
+                          selectedGroupId === null
+                            ? tokens.onPrimary
+                            : tokens.text,
                       },
                     ]}
                   >
-                    <Text
-                      style={{
-                        fontWeight: '800',
-                        fontSize: 12,
-                        color: isSelected ? '#FFFFFF' : tokens.text,
-                      }}
-                    >
-                      🏠 {g.name}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
+                    {t('adminAssignGroupNone')}
+                  </Text>
+                </TouchableOpacity>
 
-          {/* Submit Button */}
-          <Button
-            mode="contained"
-            buttonColor={tokens.primary}
-            textColor="#FFFFFF"
-            onPress={handleCreate}
-            loading={loading}
-            disabled={loading}
-            style={styles.submitBtn}
-            contentStyle={{ paddingVertical: 6 }}
-            labelStyle={{ fontWeight: '800', fontSize: 15 }}
-          >
-            Créer l'accès maintenant
-          </Button>
+                {groups.map((g) => {
+                  const isSelected = selectedGroupId === g.id;
+                  return (
+                    <TouchableOpacity
+                      key={g.id}
+                      activeOpacity={0.8}
+                      disabled={loading}
+                      onPress={() => {
+                        feedbackService.selection();
+                        setSelectedGroupId(g.id);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={g.name}
+                      accessibilityState={{ selected: isSelected }}
+                      style={[
+                        styles.groupChip,
+                        {
+                          backgroundColor: isSelected ? tokens.success : tokens.bg,
+                          borderColor: isSelected
+                            ? tokens.success
+                            : tokens.borderSubtle,
+                        },
+                      ]}
+                    >
+                      <MaterialCommunityIcons
+                        name="home-outline"
+                        size={16}
+                        color={isSelected ? tokens.onSuccess : tokens.textSecondary}
+                        importantForAccessibility="no"
+                      />
+                      <Text
+                        style={[
+                          TYPOGRAPHY.caption,
+                          {
+                            color: isSelected ? tokens.onSuccess : tokens.text,
+                          },
+                        ]}
+                      >
+                        {g.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            {/* Inline Server Error Box */}
+            {formError ? (
+              <View
+                accessibilityLiveRegion="polite"
+                style={[
+                  styles.errorBox,
+                  { backgroundColor: tokens.errorSoft, borderColor: tokens.error },
+                ]}
+              >
+                <Text style={[TYPOGRAPHY.caption, { color: tokens.error }]}>
+                  {formError}
+                </Text>
+              </View>
+            ) : null}
+
+            {/* Primary Submit CTA */}
+            <Button
+              mode="contained"
+              buttonColor={tokens.primary}
+              textColor={tokens.onPrimary}
+              icon="account-check-outline"
+              onPress={handleCreate}
+              loading={loading}
+              disabled={loading}
+              style={styles.submitBtn}
+              contentStyle={styles.touchBtnContent}
+              labelStyle={styles.buttonLabel}
+              accessibilityLabel={t('adminCreateSubmitBtn')}
+            >
+              {t('adminCreateSubmitBtn')}
+            </Button>
+          </View>
         </View>
-      </View>
+      </ScrollView>
 
       <Snackbar
-        visible={Boolean(errorMessage)}
-        onDismiss={() => setErrorMessage(null)}
-        duration={4000}
-        style={{ backgroundColor: tokens.error }}
+        visible={Boolean(snackbarMessage)}
+        onDismiss={() => setSnackbarMessage(null)}
+        duration={3500}
+        wrapperStyle={{ bottom: snackbarBottom, zIndex: 9999 }}
+        style={[
+          styles.snackbar,
+          { backgroundColor: tokens.snackbarBg, borderColor: tokens.borderSubtle },
+        ]}
       >
-        {errorMessage}
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+        >
+          {snackbarMessage || ''}
+        </Text>
       </Snackbar>
-    </ScrollView>
+    </KeyboardAvoidingView>
   );
 };
 
 const styles = StyleSheet.create({
+  flex: {
+    flex: 1,
+  },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 40,
+    paddingVertical: SPACING.lg,
+    paddingBottom: 48,
     alignItems: 'center',
   },
   contentWrapper: {
     width: '100%',
-    maxWidth: 600,
+    gap: SPACING.lg,
   },
   banner: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 16,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    marginBottom: 16,
+    gap: SPACING.md,
+    padding: SPACING.lg,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    borderLeftWidth: 4,
+  },
+  bannerIconBox: {
+    width: 48,
+    height: 48,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  bannerTextCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  bannerSub: {
+    marginTop: 2,
   },
   successCard: {
-    padding: 18,
-    borderRadius: 20,
-    borderWidth: 1.5,
-    marginBottom: 16,
+    padding: SPACING.lg,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    gap: SPACING.md,
+  },
+  successHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
   },
   credsBox: {
-    gap: 4,
-    marginVertical: 6,
+    padding: SPACING.md,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    gap: SPACING.xs,
   },
-  credLine: {
-    fontSize: 13,
+  boldText: {
+    fontWeight: '700',
+  },
+  copyCardBtn: {
+    borderRadius: RADII.md,
   },
   formCard: {
-    padding: 22,
-    borderRadius: 24,
-    borderWidth: 1.5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.1,
-    shadowRadius: 14,
-    elevation: 2,
+    padding: SPACING.xl,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
   },
-  input: {
-    marginBottom: 12,
-    backgroundColor: 'transparent',
+  fieldGroup: {
+    marginBottom: SPACING.md,
+  },
+  fieldLabel: {
+    marginBottom: SPACING.xs,
+  },
+  passwordRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  passwordInput: {
+    flex: 1,
+  },
+  passwordToggleBtn: {
+    width: SPACING.touchMin,
+    height: SPACING.touchMin,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 6,
   },
   toggleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: 14,
-    borderRadius: 16,
+    gap: SPACING.md,
+    padding: SPACING.md,
+    borderRadius: RADII.md,
     borderWidth: 1,
-    marginTop: 6,
+    marginTop: SPACING.xs,
+  },
+  toggleTextCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  toggleTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  toggleSub: {
+    marginTop: 2,
+    fontWeight: '400',
+  },
+  groupAssignBlock: {
+    marginTop: SPACING.lg,
+  },
+  groupChipsRow: {
+    flexDirection: 'row',
+    gap: SPACING.sm,
+    paddingVertical: SPACING.xs,
   },
   groupChip: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.xs,
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.lg,
+    borderRadius: RADII.pill,
     borderWidth: 1,
-    marginRight: 8,
+  },
+  errorBox: {
+    marginTop: SPACING.md,
+    padding: SPACING.md,
+    borderRadius: RADII.sm,
+    borderWidth: 1,
   },
   submitBtn: {
-    marginTop: 22,
-    borderRadius: 18,
+    marginTop: SPACING.xl,
+    borderRadius: RADII.md,
+  },
+  touchBtnContent: {
+    minHeight: SPACING.touchMin,
+  },
+  buttonLabel: {
+    fontWeight: '700',
+  },
+  snackbar: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
   },
 });
 

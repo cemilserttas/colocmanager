@@ -11,10 +11,11 @@ interface LanguageState {
   language: Language;
   erasmusMode: boolean;
   initializeLanguage: () => Promise<void>;
+  setLanguage: (lang: Language) => Promise<void>;
   setErasmusMode: (enabled: boolean) => Promise<void>;
   syncLanguageWithFirestore: (uid?: string) => Promise<void>;
   loadLanguageFromFirestore: (uid: string) => Promise<void>;
-  t: (key: TranslationKey, params?: Record<string, string>) => string;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }
 
 const STORAGE_KEY = '@coloc_erasmus_mode';
@@ -22,22 +23,64 @@ const STORAGE_KEY = '@coloc_erasmus_mode';
 let hasLoadedLocalLanguage = false;
 let localLanguageMutationVersion = 0;
 
+/**
+ * Auto-detects the initial browser language on Web when no user preference has been saved yet.
+ * Returns 'en' if navigator.language starts with 'en', otherwise defaults to 'fr'.
+ */
+function detectBrowserLanguage(): Language {
+  if (typeof window !== 'undefined' && typeof navigator !== 'undefined') {
+    const browserLang =
+      navigator.language ||
+      (Array.isArray(navigator.languages) ? navigator.languages[0] : '');
+    if (typeof browserLang === 'string' && browserLang.toLowerCase().startsWith('en')) {
+      return 'en';
+    }
+  }
+  return 'fr';
+}
+
+/**
+ * Synchronizes <html lang="..."> on Web for WCAG 3.1.1 screen-reader pronunciation accuracy.
+ */
+function syncDocumentLanguage(lang: Language): void {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = lang;
+  }
+}
+
+const initialLanguage: Language = detectBrowserLanguage();
+syncDocumentLanguage(initialLanguage);
+
 export const useLanguageStore = create<LanguageState>((set, get) => ({
-  language: 'fr',
-  erasmusMode: false,
+  language: initialLanguage,
+  erasmusMode: initialLanguage === 'en',
 
   initializeLanguage: async () => {
     try {
       const saved = await AsyncStorage.getItem(STORAGE_KEY);
       if (saved !== null) {
         const isErasmus = saved === 'true';
+        const lang: Language = isErasmus ? 'en' : 'fr';
         set({
           erasmusMode: isErasmus,
-          language: isErasmus ? 'en' : 'fr',
+          language: lang,
         });
+        syncDocumentLanguage(lang);
+      } else {
+        const detected = detectBrowserLanguage();
+        set({
+          erasmusMode: detected === 'en',
+          language: detected,
+        });
+        syncDocumentLanguage(detected);
       }
     } catch {
-      // Fallback to fr
+      const detected = detectBrowserLanguage();
+      set({
+        erasmusMode: detected === 'en',
+        language: detected,
+      });
+      syncDocumentLanguage(detected);
     } finally {
       hasLoadedLocalLanguage = true;
     }
@@ -89,6 +132,7 @@ export const useLanguageStore = create<LanguageState>((set, get) => ({
           language: remoteLang,
           erasmusMode: isErasmus,
         });
+        syncDocumentLanguage(remoteLang);
         try {
           await AsyncStorage.setItem(STORAGE_KEY, isErasmus ? 'true' : 'false');
         } catch {
@@ -100,13 +144,15 @@ export const useLanguageStore = create<LanguageState>((set, get) => ({
             const saved = await AsyncStorage.getItem(STORAGE_KEY);
             if (saved !== null && localLanguageMutationVersion === versionAtStart) {
               const isErasmus = saved === 'true';
+              const lang: Language = isErasmus ? 'en' : 'fr';
               set({
                 erasmusMode: isErasmus,
-                language: isErasmus ? 'en' : 'fr',
+                language: lang,
               });
+              syncDocumentLanguage(lang);
             }
           } catch {
-            // Keep default
+            // Keep current language
           } finally {
             hasLoadedLocalLanguage = true;
           }
@@ -118,6 +164,10 @@ export const useLanguageStore = create<LanguageState>((set, get) => ({
     }
   },
 
+  setLanguage: async (lang: Language) => {
+    await get().setErasmusMode(lang === 'en');
+  },
+
   setErasmusMode: async (enabled: boolean) => {
     const lang: Language = enabled ? 'en' : 'fr';
     hasLoadedLocalLanguage = true;
@@ -126,6 +176,7 @@ export const useLanguageStore = create<LanguageState>((set, get) => ({
       erasmusMode: enabled,
       language: lang,
     });
+    syncDocumentLanguage(lang);
     try {
       await AsyncStorage.setItem(STORAGE_KEY, enabled ? 'true' : 'false');
     } catch {
@@ -134,14 +185,14 @@ export const useLanguageStore = create<LanguageState>((set, get) => ({
     void get().syncLanguageWithFirestore();
   },
 
-  t: (key: TranslationKey, params?: Record<string, string>): string => {
+  t: (key: TranslationKey, params?: Record<string, string | number>): string => {
     const lang = get().language;
     const dict = translations[lang] || translations.fr;
-    let text: string = (dict as any)[key] || (translations.fr as any)[key] || key;
+    let text: string = (dict as Record<string, string>)[key] || (translations.fr as Record<string, string>)[key] || key;
 
     if (params) {
       Object.entries(params).forEach(([paramKey, val]) => {
-        text = text.replace(new RegExp(`\\{${paramKey}\\}`, 'g'), val);
+        text = text.replace(new RegExp(`\\{${paramKey}\\}`, 'g'), String(val));
       });
     }
 

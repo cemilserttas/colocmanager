@@ -31,12 +31,158 @@ import {
   translateNotificationTitle,
   translateNotificationBody,
 } from '../utils/notificationTranslation';
+import { isTaskOverdue, isTaskDueToday, toLocalIsoDate } from '../utils/dateFormat';
 import { useLanguageStore } from '../store/useLanguageStore';
 
 export interface WebPushDispatchResult {
   delivered: number;
   failed: number;
   expiredEndpoints: string[];
+}
+
+export interface PeerReminderResult {
+  sent: boolean;
+  reason?: 'cooldown' | 'self';
+  nextAvailableAt?: string;
+}
+
+const DAILY_DIGEST_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const INACTIVITY_PAUSE_MS = 7 * 24 * 60 * 60 * 1000;
+const PEER_REMINDER_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_QUIET_START = '22:00';
+const DEFAULT_QUIET_END = '08:00';
+
+// Safe cross-platform key/value storage (Web localStorage, native AsyncStorage via lazy require, memory fallback for tests)
+const memoryStorage = new Map<string, string>();
+
+async function readLocalValue(key: string): Promise<string | null> {
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return memoryStorage.get(key) ?? null;
+    }
+  }
+  if (Platform.OS !== 'web') {
+    try {
+      const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+      return await AsyncStorage.getItem(key);
+    } catch {
+      return memoryStorage.get(key) ?? null;
+    }
+  }
+  return memoryStorage.get(key) ?? null;
+}
+
+async function writeLocalValue(key: string, value: string): Promise<void> {
+  memoryStorage.set(key, value);
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      window.localStorage.setItem(key, value);
+      return;
+    } catch {
+      return;
+    }
+  }
+  if (Platform.OS !== 'web') {
+    try {
+      const AsyncStorage = require('@react-native-async-storage/async-storage').default;
+      await AsyncStorage.setItem(key, value);
+    } catch {
+      // Fallback already persisted in memoryStorage
+    }
+  }
+}
+
+function parseTimeToMinutes(timeStr: string | undefined, fallback: string): number {
+  const raw = typeof timeStr === 'string' && /^\d{2}:\d{2}$/.test(timeStr.trim())
+    ? timeStr.trim()
+    : fallback;
+  const [hStr, mStr] = raw.split(':');
+  const h = Math.min(23, Math.max(0, parseInt(hStr, 10) || 0));
+  const m = Math.min(59, Math.max(0, parseInt(mStr, 10) || 0));
+  return h * 60 + m;
+}
+
+/**
+ * Determines whether the given timestamp falls inside the user's configured quiet hours.
+ * Supports overnight windows (e.g. 22:00 -> 08:00) as well as same-day windows.
+ */
+export function isWithinQuietHours(
+  prefs?: Partial<NotificationPreferences> | null,
+  now: Date = new Date()
+): boolean {
+  if (!prefs?.quietHoursEnabled) {
+    return false;
+  }
+
+  const startMin = parseTimeToMinutes(prefs.quietHoursStart, DEFAULT_QUIET_START);
+  const endMin = parseTimeToMinutes(prefs.quietHoursEnd, DEFAULT_QUIET_END);
+
+  if (startMin === endMin) {
+    return false;
+  }
+
+  const currentMin = now.getHours() * 60 + now.getMinutes();
+  if (startMin < endMin) {
+    return currentMin >= startMin && currentMin < endMin;
+  }
+
+  // Overnight span (e.g. 22:00 -> 08:00)
+  return currentMin >= startMin || currentMin < endMin;
+}
+
+/**
+ * Resolves the in-app / PWA deep-link URL for a notification payload so clicking a push
+ * notification (via public/sw.js) or bell item navigates directly to the target screen.
+ */
+export function resolveNotificationUrl(
+  type: string,
+  referenceId?: string,
+  title?: string,
+  body?: string
+): string {
+  if (type === 'shopping' || type === 'purchase_turn' || type === 'product_added') {
+    return referenceId ? `/shopping/${referenceId}` : '/shopping';
+  }
+  if (type === 'cleaning' || type === 'cleaning_turn' || type === 'cleaning_added') {
+    return referenceId ? `/cleaning/${referenceId}` : '/cleaning';
+  }
+  if (
+    type === 'group' ||
+    type === 'admin' ||
+    type === 'admin_transfer' ||
+    type === 'member_joined' ||
+    type === 'member_left'
+  ) {
+    return '/members';
+  }
+  if (type === 'reminder' && referenceId) {
+    const text = `${title || ''} ${body || ''}`.toLowerCase();
+    const mentionsShopping =
+      text.includes('achat') ||
+      text.includes('acheter') ||
+      text.includes('racheter') ||
+      text.includes('course') ||
+      text.includes('épuisé') ||
+      text.includes('buy') ||
+      text.includes('restock') ||
+      text.includes('shopping');
+    const mentionsCleaning =
+      text.includes('ménage') ||
+      text.includes('tâche') ||
+      text.includes('nettoy') ||
+      text.includes('clean') ||
+      text.includes('chore');
+
+    if (mentionsShopping && !mentionsCleaning) {
+      return `/shopping/${referenceId}`;
+    }
+    if (mentionsCleaning && !mentionsShopping) {
+      return `/cleaning/${referenceId}`;
+    }
+  }
+  return '/';
 }
 
 /**
@@ -65,6 +211,7 @@ export function isNotificationAllowedByPreferences(
         bodyLower.includes('acheter') ||
         bodyLower.includes('course') ||
         bodyLower.includes('racheter') ||
+        bodyLower.includes('épuisé') ||
         titleLower.includes('restock') ||
         bodyLower.includes('restock') ||
         titleLower.includes('shopping') ||
@@ -85,7 +232,14 @@ export function isNotificationAllowedByPreferences(
         titleLower.includes('chore') ||
         bodyLower.includes('chore')));
 
-  const isAdmin = notif.type === 'admin' || notif.type === 'admin_transfer';
+  const isAdmin =
+    notif.type === 'admin' ||
+    notif.type === 'admin_transfer' ||
+    notif.type === 'admin_update' ||
+    notif.type === 'broadcast' ||
+    (notif.type === 'reminder' &&
+      (titleLower.includes('admin') || bodyLower.includes('administrateur')));
+
   const isGroup =
     notif.type === 'group' ||
     notif.type === 'member_joined' ||
@@ -118,7 +272,8 @@ const notifyDemoNotificationSubscribers = async (userId: string) => {
   }
 };
 
-const VAPID_PUBLIC_KEY = 'BDh2-B4iLPRCwHW1fJtZt9kGDDvL5sBi6zbqAin9nPgkpB7hWaE15BwmA0SFjZrdMrsMTXMaQroLFr5a-UXEFdY';
+const VAPID_PUBLIC_KEY =
+  'BDh2-B4iLPRCwHW1fJtZt9kGDDvL5sBi6zbqAin9nPgkpB7hWaE15BwmA0SFjZrdMrsMTXMaQroLFr5a-UXEFdY';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -131,11 +286,48 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+async function saveWebPushSubscriptionToFirestore(
+  userId: string,
+  subscription: PushSubscription
+): Promise<void> {
+  if (!subscription || !userId || isDemoMode() || auth?.currentUser?.uid !== userId) {
+    return;
+  }
+
+  const subJson = subscription.toJSON();
+  if (!subJson || !subJson.endpoint) {
+    return;
+  }
+
+  const userRef = doc(db, 'users', userId);
+  const userSnap = await getDoc(userRef);
+  let existingSubs: any[] = [];
+  if (userSnap.exists()) {
+    existingSubs = userSnap.data()?.webPushSubscriptions || [];
+  }
+  const filtered = existingSubs.filter(
+    (s: any) => s && s.endpoint && s.endpoint !== subJson.endpoint
+  );
+  filtered.push(subJson);
+  await updateDoc(userRef, {
+    webPushSubscriptions: filtered,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 /**
- * Service managing push tokens, local scheduled notifications,
- * foreground handlers, and Firestore notifications storage and listeners.
+ * Service managing push tokens, local scheduled notifications, quiet hours,
+ * daily reminder digest, peer reminder cooldowns, and Firestore notifications listeners.
  */
 export const notificationService = {
+  /**
+   * Records user activity timestamp so reminders auto-pause after 7 days of inactivity (UX-25).
+   */
+  async recordUserActivity(userId: string): Promise<void> {
+    if (!userId) return;
+    await writeLocalValue(`@coloc_last_active_${userId}`, String(Date.now()));
+  },
+
   /**
    * Configures foreground notification display options (sound, alert banner, badge).
    * Also ensures default Android channel is created immediately on app launch.
@@ -156,7 +348,7 @@ export const notificationService = {
         name: 'ColocManager Notifications',
         importance: Notifications.AndroidImportance.MAX,
         vibrationPattern: [0, 250, 250, 250],
-        lightColor: '#4F46E5',
+        lightColor: '#005CC5',
         sound: 'default',
       }).catch(() => {});
     }
@@ -164,9 +356,7 @@ export const notificationService = {
 
   /**
    * Requests push notification permissions from the device user.
-   * Also ensures default notification channel is created for Android.
-   *
-   * @returns Boolean indicating whether permission was granted
+   * MUST only be invoked from an explicit user gesture (onPress).
    */
   async requestPermissions(): Promise<boolean> {
     try {
@@ -193,13 +383,12 @@ export const notificationService = {
         return false;
       }
 
-      // Configure default channel for Android
       if (Platform.OS === 'android') {
         await Notifications.setNotificationChannelAsync('default', {
           name: 'ColocManager Notifications',
           importance: Notifications.AndroidImportance.MAX,
           vibrationPattern: [0, 250, 250, 250],
-          lightColor: '#4F46E5',
+          lightColor: '#005CC5',
           sound: 'default',
         });
       }
@@ -212,19 +401,24 @@ export const notificationService = {
   },
 
   /**
-   * Obtains the Expo push token for the device.
-   *
-   * @returns The push token string or null if unavailable
+   * Obtains the Expo push token for the device (user-initiated flow).
    */
-  async getExpoPushToken(): Promise<string | null> {
+  async getExpoPushToken(allowPrompt: boolean = true): Promise<string | null> {
     try {
       if (!Device.isDevice) {
         return null;
       }
 
-      const hasPermission = await notificationService.requestPermissions();
-      if (!hasPermission) {
-        return null;
+      if (allowPrompt) {
+        const hasPermission = await notificationService.requestPermissions();
+        if (!hasPermission) {
+          return null;
+        }
+      } else {
+        const { status } = await Notifications.getPermissionsAsync();
+        if (status !== 'granted') {
+          return null;
+        }
       }
 
       const projectId =
@@ -244,15 +438,13 @@ export const notificationService = {
 
   /**
    * Obtains the Expo push token and saves it in the user's Firestore document.
-   *
-   * @param userId - The user's UID
    */
   async registerForPushNotifications(userId: string): Promise<void> {
     if (isDemoMode() || !userId || auth?.currentUser?.uid !== userId) {
       return;
     }
     try {
-      const token = await notificationService.getExpoPushToken();
+      const token = await notificationService.getExpoPushToken(true);
       if (token) {
         const userRef = doc(db, 'users', userId);
         await updateDoc(userRef, {
@@ -263,6 +455,28 @@ export const notificationService = {
     } catch (error: any) {
       console.error(`Error registering push token for user ${userId}:`, error);
       throw error;
+    }
+  },
+
+  /**
+   * Silently syncs the native Expo push token ONLY if OS permission is already 'granted'.
+   * Never prompts the user.
+   */
+  async syncPushTokenIfGranted(userId: string): Promise<void> {
+    if (Platform.OS === 'web' || isDemoMode() || !userId || auth?.currentUser?.uid !== userId) {
+      return;
+    }
+    try {
+      const token = await notificationService.getExpoPushToken(false);
+      if (token) {
+        const userRef = doc(db, 'users', userId);
+        await updateDoc(userRef, {
+          fcmToken: token,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    } catch (error) {
+      console.warn('Silent Expo push token sync failed (non-fatal):', error);
     }
   },
 
@@ -304,9 +518,48 @@ export const notificationService = {
   },
 
   /**
+   * UX-07: Silently subscribes/syncs Web Push ONLY when Notification.permission === 'granted'.
+   * NEVER triggers a browser permission prompt! Safe to call on mount/login.
+   */
+  async syncWebPushIfAlreadyGranted(userId?: string): Promise<any | null> {
+    if (
+      Platform.OS !== 'web' ||
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted' ||
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window)
+    ) {
+      return null;
+    }
+
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      let subscription = await registration.pushManager.getSubscription();
+
+      if (!subscription) {
+        const applicationServerKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: applicationServerKey as any,
+        });
+      }
+
+      if (subscription && userId) {
+        await saveWebPushSubscriptionToFirestore(userId, subscription);
+      }
+
+      return subscription;
+    } catch (err) {
+      console.warn('Silent Web Push sync skipped:', err);
+      return null;
+    }
+  },
+
+  /**
    * Registers the browser / PWA for Web Push via Service Worker PushManager
    * and saves the subscription to the user's Firestore profile.
-   * This enables receiving system push notifications even when the app is completely closed.
+   * MUST only be called from a user-initiated gesture (onPress).
    */
   async registerWebPushSubscription(userId?: string): Promise<any | null> {
     if (
@@ -337,29 +590,8 @@ export const notificationService = {
         });
       }
 
-      if (
-        subscription &&
-        userId &&
-        !isDemoMode() &&
-        auth?.currentUser?.uid === userId
-      ) {
-        const subJson = subscription.toJSON();
-        if (subJson && subJson.endpoint) {
-          const userRef = doc(db, 'users', userId);
-          const userSnap = await getDoc(userRef);
-          let existingSubs: any[] = [];
-          if (userSnap.exists()) {
-            existingSubs = userSnap.data()?.webPushSubscriptions || [];
-          }
-          const filtered = existingSubs.filter(
-            (s: any) => s && s.endpoint && s.endpoint !== subJson.endpoint
-          );
-          filtered.push(subJson);
-          await updateDoc(userRef, {
-            webPushSubscriptions: filtered,
-            updatedAt: new Date().toISOString(),
-          });
-        }
+      if (subscription && userId) {
+        await saveWebPushSubscriptionToFirestore(userId, subscription);
       }
 
       return subscription;
@@ -370,8 +602,7 @@ export const notificationService = {
   },
 
   /**
-   * Sends a Web Push payload to one or more Web Push subscriptions via our /api/send-push endpoint.
-   * Delivered directly by Apple APNs / Google FCM even when the app is completely closed.
+   * Sends a Web Push payload to one or more Web Push subscriptions via /api/send-push.
    */
   async sendWebPush(
     subscriptions: any[],
@@ -473,8 +704,6 @@ export const notificationService = {
 
   /**
    * Schedules a Web Push notification to test delivery when the app is completely closed.
-   * Gives the user delaySeconds (default 5s) to close the app or lock their phone.
-   * Calls onScheduled immediately once the keepalive request is launched (before the server delay elapses).
    */
   async testClosedAppWebPush(
     userId?: string,
@@ -492,7 +721,6 @@ export const notificationService = {
       const sub = await notificationService.registerWebPushSubscription(userId);
       if (!sub) return false;
 
-      // Ensure auth token is ready before telling the user to close/lock the app
       const idToken = await auth.currentUser.getIdToken();
       if (!idToken) return false;
 
@@ -500,8 +728,8 @@ export const notificationService = {
       const isEn = useLanguageStore.getState().language === 'en';
       const title = 'ColocManager';
       const body = isEn
-        ? 'Notification received successfully while the app was closed!'
-        : "Notification reçue avec succès alors que l'application était fermée !";
+        ? 'Background notification delivered successfully!'
+        : 'Notification en arrière-plan reçue avec succès !';
       const notifId = `test-closed-${Date.now()}`;
 
       let wentBackground = false;
@@ -519,19 +747,17 @@ export const notificationService = {
           [subData],
           title,
           body,
-          { test: true, notifId },
+          { test: true, notifId, url: '/' },
           delaySeconds,
           userId || auth.currentUser.uid
         );
 
-        // Notify caller immediately so UI tells user to lock/close app without blocking for delaySeconds
         onScheduled?.();
 
         const result = await pushPromise;
         if (result) {
           return result.delivered > 0;
         }
-        // If the page moved to background/closed, keepalive lets the server deliver even if JS fetch aborts
         return wentBackground;
       } finally {
         if (typeof document !== 'undefined') {
@@ -582,7 +808,6 @@ export const notificationService = {
             // Ignore
           }
         }
-        // Web execution terminates here to avoid calling unsupported native Expo Notifications API on web
         return;
       }
 
@@ -636,11 +861,6 @@ export const notificationService = {
     }
   },
 
-  /**
-   * Cancels a previously scheduled local notification.
-   *
-   * @param notificationId - The notification identifier to cancel
-   */
   async cancelNotification(notificationId: string): Promise<void> {
     try {
       await Notifications.cancelScheduledNotificationAsync(notificationId);
@@ -651,20 +871,17 @@ export const notificationService = {
   },
 
   /**
-   * Creates and stores a notification record in the Firestore 'notifications' collection.
-   *
-   * @param recipientUid - The user ID to whom the notification belongs
-   * @param type - Notification category (e.g. 'shopping', 'cleaning', 'group')
-   * @param title - Notification title
-   * @param body - Notification message body
-   * @param referenceId - Optional related document ID (e.g. taskId, productId)
+   * Creates and stores a notification record in the Firestore 'notifications' collection,
+   * then dispatches remote push respecting category preferences, quiet hours, Erasmus language,
+   * and deep-link URL metadata.
    */
   async addNotificationToFirestore(
     recipientUid: string,
     type: NotificationType,
     title: string,
     body: string,
-    referenceId?: string
+    referenceId?: string,
+    urlOverride?: string
   ): Promise<void> {
     const notifId = `notif-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const newNotification: AppNotification = {
@@ -696,10 +913,13 @@ export const notificationService = {
         const recipientUserDoc = await getDoc(doc(db, 'users', recipientUid));
         if (recipientUserDoc.exists()) {
           const userData = recipientUserDoc.data();
-          const isAllowed = isNotificationAllowedByPreferences(
-            { type, title, body },
-            userData?.notificationPreferences
-          );
+          const prefs = userData?.notificationPreferences as
+            | Partial<NotificationPreferences>
+            | undefined;
+
+          const isAllowed =
+            isNotificationAllowedByPreferences({ type, title, body }, prefs) &&
+            !isWithinQuietHours(prefs);
 
           if (isAllowed) {
             const isEnglish = userData?.language === 'en';
@@ -707,10 +927,13 @@ export const notificationService = {
             const cleanBody = stripLeadingEmojis(body) || body;
             const pushTitle = translateNotificationTitle(cleanTitle, isEnglish);
             const pushBody = translateNotificationBody(cleanBody, isEnglish);
+            const targetUrl =
+              urlOverride || resolveNotificationUrl(type, referenceId, cleanTitle, cleanBody);
             const pushData = {
               type,
               ...(referenceId ? { referenceId } : {}),
               notifId: notifRef.id,
+              url: targetUrl,
             };
 
             const pushToken = userData?.fcmToken;
@@ -745,12 +968,6 @@ export const notificationService = {
     }
   },
 
-  /**
-   * Retrieves all notifications for a specific user, sorted newest first.
-   *
-   * @param userId - The user's UID
-   * @returns Array of AppNotification objects
-   */
   async getNotifications(userId: string): Promise<AppNotification[]> {
     if (isDemoMode()) {
       return await mockStorage.getNotifications(userId);
@@ -766,7 +983,6 @@ export const notificationService = {
 
       return querySnap.docs.map((docSnap) => docSnap.data() as AppNotification);
     } catch (error) {
-      // Graceful fallback to client-side sort if compound index is pending
       console.warn('Retrying notification query without orderBy clause:', error);
       try {
         const fallbackQuery = query(
@@ -789,23 +1005,21 @@ export const notificationService = {
     }
   },
 
-  /**
-   * Marks a notification as read in Firestore.
-   *
-   * @param notifId - The unique notification document ID
-   */
   async markNotificationRead(notifId: string, recipientUid?: string): Promise<void> {
     if (isDemoMode()) {
       await mockStorage.markNotificationRead(notifId);
       if (recipientUid) {
         notifyDemoNotificationSubscribers(recipientUid).catch(() => {});
       } else {
-        mockStorage.getNotifications().then((all) => {
-          const target = all.find((n) => n.id === notifId || n.notifId === notifId);
-          if (target?.recipientUid) {
-            notifyDemoNotificationSubscribers(target.recipientUid).catch(() => {});
-          }
-        }).catch(() => {});
+        mockStorage
+          .getNotifications()
+          .then((all) => {
+            const target = all.find((n) => n.id === notifId || n.notifId === notifId);
+            if (target?.recipientUid) {
+              notifyDemoNotificationSubscribers(target.recipientUid).catch(() => {});
+            }
+          })
+          .catch(() => {});
       }
       return;
     }
@@ -824,9 +1038,6 @@ export const notificationService = {
     }
   },
 
-  /**
-   * Deletes a specific notification record.
-   */
   async deleteNotification(notifId: string, recipientUid?: string): Promise<void> {
     if (isDemoMode()) {
       await mockStorage.deleteNotification(notifId);
@@ -847,9 +1058,6 @@ export const notificationService = {
     }
   },
 
-  /**
-   * Clears all notifications for a specific user.
-   */
   async clearAllNotifications(userId: string): Promise<void> {
     if (isDemoMode()) {
       await mockStorage.clearAllNotifications(userId);
@@ -876,8 +1084,12 @@ export const notificationService = {
   },
 
   /**
-   * Automatically generates reminder notifications in Firestore
-   * for the user's upcoming/overdue tasks or shopping turns.
+   * UX-25 Notification Economy:
+   * - Auto-pauses after 7 days of user inactivity.
+   * - Persists last digest timestamp in `@coloc_last_digest_${userId}` so clearing the bell
+   *   never re-triggers reminder bursts within 24 hours.
+   * - Aggregates all due shopping turns & cleaning chores into AT MOST 1 concise daily digest
+   *   (`<= 10` words, ISO YYYY-MM-DD dates, respectful of 23:59:59 due-day boundary).
    */
   async checkAndGenerateReminders(
     userId: string,
@@ -888,112 +1100,190 @@ export const notificationService = {
     if (!userId) return;
 
     try {
-      // Get recent notifications for this user to avoid duplicating reminders in the last 24h
-      const existingNotifs = await notificationService.getNotifications(userId);
-      const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+      const nowMs = Date.now();
 
-      // 1. Check shopping items where it's currently userId's turn and restock is needed
-      for (const p of products) {
-        if (!p.isActive || !p.rotationOrder || p.rotationOrder.length === 0) continue;
-        if (p.needsRestock === false) continue;
-        const currentBuyer = getCurrentAssignee(p.rotationOrder, p.currentTurnIndex ?? 0);
-        if (currentBuyer === userId) {
-          const hasRecentReminder = existingNotifs.some((n) => {
-            const notifTime = new Date(n.createdAt).getTime();
-            return (
-              n.referenceId === p.id &&
-              (n.type === 'reminder' || n.type === 'purchase_turn') &&
-              notifTime > oneDayAgo
-            );
-          });
-
-          if (!hasRecentReminder) {
-              await notificationService.addNotificationToFirestore(
-                userId,
-                'reminder',
-                'Rappel d\'achat !',
-                `C'est votre tour d'acheter : "${p.name}". Pensez-y lors de vos courses !`,
-                p.id
-              );
-            }
-          }
+      // 1. Auto-pause after 7 days of inactivity
+      const lastActiveRaw = await readLocalValue(`@coloc_last_active_${userId}`);
+      if (lastActiveRaw) {
+        const lastActiveMs = Number(lastActiveRaw);
+        if (Number.isFinite(lastActiveMs) && nowMs - lastActiveMs > INACTIVITY_PAUSE_MS) {
+          return;
         }
-
-        // 2. Check cleaning tasks where it's currently userId's turn and due soon or overdue
-        for (const t of tasks) {
-          if (!t.isActive || !t.rotationOrder || t.rotationOrder.length === 0) continue;
-          const currentCleaner = getCurrentAssignee(t.rotationOrder, t.currentTurnIndex ?? 0);
-          if (currentCleaner === userId && t.nextDueDate) {
-            const dueDate = new Date(t.nextDueDate).getTime();
-            const isOverdue = dueDate < Date.now();
-            const isDueSoon = dueDate - Date.now() < 2 * 24 * 60 * 60 * 1000; // within 48h
-
-            if (isOverdue || isDueSoon) {
-              const hasRecentReminder = existingNotifs.some((n) => {
-                const notifTime = new Date(n.createdAt).getTime();
-                return (
-                  n.referenceId === t.id &&
-                  (n.type === 'reminder' || n.type === 'cleaning_turn') &&
-                  notifTime > oneDayAgo
-                );
-              });
-
-              if (!hasRecentReminder) {
-                const formattedDate = new Date(t.nextDueDate).toLocaleDateString('fr-FR', {
-                  day: 'numeric',
-                  month: 'short',
-                });
-
-                await notificationService.addNotificationToFirestore(
-                  userId,
-                  'reminder',
-                  isOverdue ? 'Tâche en retard !' : 'Rappel de ménage !',
-                  isOverdue
-                    ? `La tâche "${t.name}" (${t.area}) est en retard ! Pensez à l'effectuer dès que possible.`
-                    : `N'oubliez pas : votre tâche "${t.name}" (${t.area}) est prévue pour le ${formattedDate}.`,
-                  t.id
-                );
-              }
-            }
-          }
-        }
-      } catch (err) {
-        console.warn('Error running checkAndGenerateReminders:', err);
+      } else {
+        await writeLocalValue(`@coloc_last_active_${userId}`, String(nowMs));
       }
-    },
 
-    /**
-     * Sends an immediate peer reminder to a roommate from another roommate/admin.
-     */
-    async sendPeerReminder(
-      senderName: string,
-      recipientUid: string,
-      itemType: 'shopping' | 'cleaning',
-      itemName: string,
-      itemId: string
-    ): Promise<void> {
-      const title = 'Rappel amical de colocation';
+      // 2. Enforce at most 1 daily digest per 24h (persisted independently from bell contents)
+      const digestKey = `@coloc_last_digest_${userId}`;
+      const lastDigestRaw = await readLocalValue(digestKey);
+      if (lastDigestRaw) {
+        const lastDigestMs = Number(lastDigestRaw);
+        if (Number.isFinite(lastDigestMs) && nowMs - lastDigestMs < DAILY_DIGEST_INTERVAL_MS) {
+          return;
+        }
+      }
+
+      // Extra cross-device safeguard: skip if a recent digest already exists in Firestore
+      const existingNotifs = await notificationService.getNotifications(userId);
+      const oneDayAgo = nowMs - DAILY_DIGEST_INTERVAL_MS;
+      const hasRecentDigest = existingNotifs.some((n) => {
+        const notifTime = new Date(n.createdAt).getTime();
+        return (
+          n.type === 'reminder' &&
+          notifTime > oneDayAgo &&
+          (n.title === 'Rappel quotidien' || n.title === 'Daily reminder')
+        );
+      });
+      if (hasRecentDigest) {
+        await writeLocalValue(digestKey, String(nowMs));
+        return;
+      }
+
+      // 3. Collect due shopping turns (only active items needing restock where it's userId's turn)
+      const dueProducts = products.filter((p) => {
+        if (!p.isActive || !p.rotationOrder || p.rotationOrder.length === 0) return false;
+        if (p.needsRestock === false) return false;
+        return getCurrentAssignee(p.rotationOrder, p.currentTurnIndex ?? 0) === userId;
+      });
+
+      // 4. Collect due/overdue cleaning tasks (respecting 23:59:59 local end-of-day boundary)
+      const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
+      const dueTasks = tasks.filter((t) => {
+        if (!t.isActive || !t.rotationOrder || t.rotationOrder.length === 0) return false;
+        if (getCurrentAssignee(t.rotationOrder, t.currentTurnIndex ?? 0) !== userId) return false;
+        if (!t.nextDueDate) return false;
+        if (isTaskOverdue(t.nextDueDate) || isTaskDueToday(t.nextDueDate)) return true;
+        const dueMs = new Date(t.nextDueDate).getTime();
+        return !Number.isNaN(dueMs) && dueMs - nowMs < twoDaysMs;
+      });
+
+      const shoppingCount = dueProducts.length;
+      const cleaningCount = dueTasks.length;
+
+      if (shoppingCount === 0 && cleaningCount === 0) {
+        return;
+      }
+
+      // 5. Build at most 1 concise daily digest (<= 10 words, ISO YYYY-MM-DD date)
+      let body: string;
+      let referenceId: string | undefined;
+      let targetUrl = '/';
+
+      if (shoppingCount > 0 && cleaningCount > 0) {
+        const shopWord = shoppingCount > 1 ? 'achats' : 'achat';
+        const cleanWord = cleaningCount > 1 ? 'ménages' : 'ménage';
+        body = `Aujourd'hui : ${shoppingCount} ${shopWord} et ${cleaningCount} ${cleanWord} à faire.`;
+        referenceId = groupId || dueProducts[0].id;
+        targetUrl = '/';
+      } else if (shoppingCount === 1) {
+        body = `Votre tour d'acheter "${dueProducts[0].name}" aujourd'hui.`;
+        referenceId = dueProducts[0].id;
+        targetUrl = `/shopping/${dueProducts[0].id}`;
+      } else if (shoppingCount > 1) {
+        body = `Vous avez ${shoppingCount} achats à faire aujourd'hui.`;
+        referenceId = dueProducts[0].id;
+        targetUrl = '/shopping';
+      } else if (cleaningCount === 1) {
+        const task = dueTasks[0];
+        if (isTaskOverdue(task.nextDueDate)) {
+          body = `Tâche en retard : "${task.name}".`;
+        } else {
+          const isoDate = toLocalIsoDate(task.nextDueDate);
+          body = `Ménage prévu : "${task.name}" le ${isoDate}.`;
+        }
+        referenceId = task.id;
+        targetUrl = `/cleaning/${task.id}`;
+      } else {
+        body = `Vous avez ${cleaningCount} tâches de ménage à faire.`;
+        referenceId = dueTasks[0].id;
+        targetUrl = '/cleaning';
+      }
+
+      await writeLocalValue(digestKey, String(nowMs));
+      await notificationService.addNotificationToFirestore(
+        userId,
+        'reminder',
+        'Rappel quotidien',
+        body,
+        referenceId,
+        targetUrl
+      );
+    } catch (err) {
+      console.warn('Error running checkAndGenerateReminders:', err);
+    }
+  },
+
+  /**
+   * Returns remaining cooldown milliseconds for sending a peer reminder to recipientUid for itemId.
+   * Returns 0 when sending is allowed.
+   */
+  async getPeerReminderCooldownRemaining(
+    recipientUid: string,
+    itemId: string
+  ): Promise<number> {
+    if (!recipientUid || !itemId) return 0;
+    const key = `@coloc_peer_reminder_${recipientUid}_${itemId}`;
+    const raw = await readLocalValue(key);
+    if (!raw) return 0;
+    const lastSentMs = Number(raw);
+    if (!Number.isFinite(lastSentMs)) return 0;
+    const remaining = PEER_REMINDER_COOLDOWN_MS - (Date.now() - lastSentMs);
+    return remaining > 0 ? remaining : 0;
+  },
+
+  /**
+   * Sends a polite, concise (<= 10 words) peer reminder to a roommate with a 12-hour per-item cooldown.
+   * Never sends a self-notification.
+   */
+  async sendPeerReminder(
+    senderName: string,
+    recipientUid: string,
+    itemType: 'shopping' | 'cleaning',
+    itemName: string,
+    itemId: string
+  ): Promise<PeerReminderResult> {
+    // Strict per-user isolation: never self-notify
+    if (!recipientUid || auth?.currentUser?.uid === recipientUid) {
+      return { sent: false, reason: 'self' };
+    }
+
+    const remainingMs = await notificationService.getPeerReminderCooldownRemaining(
+      recipientUid,
+      itemId
+    );
+    if (remainingMs > 0) {
+      return {
+        sent: false,
+        reason: 'cooldown',
+        nextAvailableAt: new Date(Date.now() + remainingMs).toISOString(),
+      };
+    }
+
+    const cleanSender = (senderName || 'Un colocataire').trim();
+    const title = 'Rappel de colocation';
     const body =
       itemType === 'shopping'
-        ? `${senderName} vous rappelle gentiment qu'il faut acheter "${itemName}".`
-        : `${senderName} vous rappelle gentiment qu'il faut effectuer la tâche "${itemName}".`;
+        ? `${cleanSender} vous rappelle d'acheter "${itemName}".`
+        : `${cleanSender} vous rappelle la tâche "${itemName}".`;
+    const targetUrl = itemType === 'shopping' ? `/shopping/${itemId}` : `/cleaning/${itemId}`;
 
     await notificationService.addNotificationToFirestore(
       recipientUid,
       'reminder',
       title,
       body,
-      itemId
+      itemId,
+      targetUrl
     );
+
+    await writeLocalValue(
+      `@coloc_peer_reminder_${recipientUid}_${itemId}`,
+      String(Date.now())
+    );
+
+    return { sent: true };
   },
 
-  /**
-   * Subscribes to real-time notification updates for a specific user.
-   *
-   * @param userId - The user's UID
-   * @param callback - Callback receiving the updated array of AppNotification objects
-   * @returns Unsubscribe function
-   */
   subscribeToNotifications(
     userId: string,
     callback: (notifications: AppNotification[]) => void

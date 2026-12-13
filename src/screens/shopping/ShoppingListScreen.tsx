@@ -1,71 +1,104 @@
-import React, { useState, useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  View,
-  StyleSheet,
   FlatList,
+  LayoutChangeEvent,
+  Pressable,
   RefreshControl,
-  TouchableOpacity,
+  StyleSheet,
+  View,
 } from 'react-native';
-import {
-  Text,
-  Button,
-  FAB,
-  Snackbar,
-  ActivityIndicator,
-  Chip,
-} from 'react-native-paper';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { FAB, Snackbar, Text } from 'react-native-paper';
+import { useIsFocused } from '@react-navigation/native';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useAuth } from '../../hooks/useAuth';
 import { useGroup } from '../../hooks/useGroup';
 import { useShopping } from '../../hooks/useShopping';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
+import { PurchaseUndoSnapshot, useShoppingStore } from '../../store/useShoppingStore';
+import { useThemeStore } from '../../store/useThemeStore';
 import { useLanguageStore } from '../../store/useLanguageStore';
-import { soundService } from '../../services/soundService';
-import { Product, GroupMember } from '../../types';
+import {
+  DARK_TOKENS,
+  getThemeTokens,
+  innerRadius,
+  RADII,
+  SPACING,
+  TYPOGRAPHY,
+} from '../../theme/tokens';
+import {
+  useBottomChromeInset,
+  useBottomChromeStore,
+  useWindowSizeClass,
+} from '../../hooks/useAdaptiveLayout';
+import { feedbackService } from '../../services/feedbackService';
+import { GroupMember, Product } from '../../types';
+import { ShoppingSegment } from '../../navigation/types';
 import { getCurrentAssignee } from '../../utils/rotation';
-import { spacing } from '../../constants/theme';
+import { formatShortDate } from '../../utils/dateFormat';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
+import { AppHeader } from '../../components/common/AppHeader';
+import { NotificationBell } from '../../components/common/NotificationBell';
 import { PwaGuidanceBanner } from '../../components/common/PwaGuidanceBanner';
+import { CardListSkeleton } from '../../components/common/CardListSkeleton';
 
-/**
- * Resolves a user ID to a member display name.
- */
-const getMemberName = (uid: string, members: GroupMember[]): string => {
+const getMemberName = (
+  uid: string,
+  members: GroupMember[],
+  fallbackLabel: string
+): string => {
   const member = members.find((m) => m.userId === uid || m.id === uid);
-  return member?.displayName || member?.email || 'Membre';
+  return member?.displayName || member?.email || fallbackLabel;
 };
 
-/**
- * Formats ISO date string to localized readable format.
- */
-const formatDate = (dateValue?: string | Date | null, isEnglish: boolean = false): string => {
-  if (!dateValue) return isEnglish ? 'None' : 'Aucun';
-  try {
-    const date = dateValue instanceof Date ? dateValue : new Date(dateValue);
-    return date.toLocaleDateString(isEnglish ? 'en-US' : 'fr-FR', {
-      day: 'numeric',
-      month: 'short',
-    });
-  } catch {
-    return String(dateValue);
-  }
-};
-
-interface ShoppingListScreenProps {
+export interface ShoppingListScreenProps {
   navigation: {
     navigate: (screen: string, params?: any) => void;
   };
+  route?: {
+    params?: {
+      initialSegment?: ShoppingSegment;
+    };
+  };
+  defaultSegment?: ShoppingSegment;
 }
 
+interface SnackbarState {
+  visible: boolean;
+  message: string;
+  undoLabel?: string;
+  onUndo?: () => void;
+}
+
+const INITIAL_SNACKBAR: SnackbarState = {
+  visible: false,
+  message: '',
+};
+
 /**
- * Shopping list screen displaying recurring shared flat items,
- * rotation indicators, in-stock status, and turn execution triggers.
+ * Unified Courses Screen (Shopping + In Stock merged cleanly into 1 tab).
+ *
+ * - 2-segment control: "À acheter (N)" (`to_buy`) & "En stock (N)" (`in_stock`).
+ * - Honors `route.params?.initialSegment` so `/inventory` deep links open directly on `En stock`.
+ * - Preserves core product rule 100%: validating a purchase advances the rotation and moves the
+ *   item to `En stock` (`needsRestock: false`) WITHOUT notifying the next buyer until a roommate
+ *   explicitly requests restock from `En stock` (real-time cancelable).
+ * - Consistent tap mental model: tapping any card body ALWAYS opens `ProductDetail`.
  */
-export const ShoppingListScreen: React.FC<ShoppingListScreenProps> = ({ navigation }) => {
+export const ShoppingListScreen: React.FC<ShoppingListScreenProps> = ({
+  navigation,
+  route,
+  defaultSegment = 'to_buy',
+}) => {
+  const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
-  const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
+  const isDark = useThemeStore((s) => s.isDark);
+  const tokens = getThemeTokens(isDark);
   const { t, language } = useLanguageStore();
   const isEn = language === 'en';
+  const dateLang = isEn ? 'en' : 'fr';
+
+  const { isCompact, contentMaxWidth, horizontalPadding } = useWindowSizeClass();
+  const numColumns = isCompact ? 1 : 2;
 
   const { user } = useAuth();
   const { group, members } = useGroup();
@@ -73,44 +106,193 @@ export const ShoppingListScreen: React.FC<ShoppingListScreenProps> = ({ navigati
     products = [],
     loading,
     error: shoppingError,
+    clearError,
     markAsPurchased,
     requestRestock,
+    requestRestockMultiple,
     cancelRestock,
+    cancelRestockMultiple,
     fetchProducts,
   } = useShopping();
 
-  const [filter, setFilter] = useState<'toBuy' | 'inStock' | 'all'>('toBuy');
+  const undoPurchase = useShoppingStore((s) => s.undoPurchase);
+  const pendingIds = useShoppingStore((s) => s.pendingIds);
+  const isPending = useCallback(
+    (productId: string) => Boolean(pendingIds[productId]),
+    [pendingIds]
+  );
+
+  const setContextualBar = useBottomChromeStore((s) => s.setContextualBar);
+  const clearContextualBar = useBottomChromeStore((s) => s.clearContextualBar);
+
+  const paramSegment = route?.params?.initialSegment;
+  const [activeSegment, setActiveSegment] = useState<ShoppingSegment>(
+    paramSegment === 'in_stock' || paramSegment === 'to_buy'
+      ? paramSegment
+      : defaultSegment
+  );
+  const [toBuyFilter, setToBuyFilter] = useState<'all' | 'mine'>('all');
+  const [isMultiSelect, setIsMultiSelect] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [recentlyRestockedIds, setRecentlyRestockedIds] = useState<Set<string>>(
+    new Set()
+  );
   const [refreshing, setRefreshing] = useState(false);
-  const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
-  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
-  const [snackbarVisible, setSnackbarVisible] = useState(false);
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [snackbar, setSnackbar] = useState<SnackbarState>(INITIAL_SNACKBAR);
+
+  // Sync deep-link or programmatic route param updates (e.g. /inventory -> 'in_stock')
+  useEffect(() => {
+    if (paramSegment === 'in_stock' || paramSegment === 'to_buy') {
+      setActiveSegment(paramSegment);
+      setIsMultiSelect(false);
+      setSelectedIds(new Set());
+      setRecentlyRestockedIds(new Set());
+    }
+  }, [paramSegment]);
+
+  const isAdmin = useMemo(
+    () =>
+      Boolean(user?.uid) &&
+      (group?.adminUid === user?.uid ||
+        members.some(
+          (m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'
+        )),
+    [user?.uid, group?.adminUid, members]
+  );
+
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.isActive !== false),
+    [products]
+  );
 
   const toBuyProducts = useMemo(
-    () => products.filter((p) => p.isActive !== false && p.needsRestock !== false),
-    [products]
+    () => activeProducts.filter((p) => p.needsRestock !== false),
+    [activeProducts]
   );
+
   const inStockProducts = useMemo(
-    () => products.filter((p) => p.isActive !== false && p.needsRestock === false),
-    [products]
+    () => activeProducts.filter((p) => p.needsRestock === false),
+    [activeProducts]
   );
 
-  const displayedProducts = useMemo(() => {
-    if (filter === 'toBuy') return toBuyProducts;
-    if (filter === 'inStock') return inStockProducts;
-    return products.filter((p) => p.isActive !== false);
-  }, [products, filter, toBuyProducts, inStockProducts]);
+  const myTurnToBuyCount = useMemo(
+    () =>
+      toBuyProducts.filter(
+        (p) =>
+          getCurrentAssignee(p.rotationOrder || [], p.currentTurnIndex ?? 0) ===
+          user?.uid
+      ).length,
+    [toBuyProducts, user?.uid]
+  );
 
-  const isAdmin =
-    Boolean(user?.uid) &&
-    (group?.adminUid === user?.uid ||
-      members.some((m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'));
+  const displayedToBuyProducts = useMemo(() => {
+    const base =
+      toBuyFilter === 'mine'
+        ? toBuyProducts.filter(
+            (p) =>
+              getCurrentAssignee(p.rotationOrder || [], p.currentTurnIndex ?? 0) ===
+              user?.uid
+          )
+        : toBuyProducts;
 
-  /**
-   * Refreshes the product catalog.
-   */
+    // Surface current user's turns cleanly at the top for immediate scan
+    return [...base].sort((a, b) => {
+      const aMine =
+        getCurrentAssignee(a.rotationOrder || [], a.currentTurnIndex ?? 0) ===
+        user?.uid;
+      const bMine =
+        getCurrentAssignee(b.rotationOrder || [], b.currentTurnIndex ?? 0) ===
+        user?.uid;
+      if (aMine !== bMine) return aMine ? -1 : 1;
+      return a.name.localeCompare(b.name, dateLang);
+    });
+  }, [toBuyProducts, toBuyFilter, user?.uid, dateLang]);
+
+  // Keep recently restocked items visible inline in `En stock` while the user stays
+  // on this segment so they can cancel their restock request in real time in 1 tap.
+  const displayedInStockProducts = useMemo(() => {
+    return activeProducts
+      .filter((p) => p.needsRestock === false || recentlyRestockedIds.has(p.id))
+      .sort((a, b) => a.name.localeCompare(b.name, dateLang));
+  }, [activeProducts, recentlyRestockedIds, dateLang]);
+
+  const displayedProducts =
+    activeSegment === 'to_buy' ? displayedToBuyProducts : displayedInStockProducts;
+
+  const selectedItems = useMemo(
+    () => displayedInStockProducts.filter((p) => selectedIds.has(p.id)),
+    [displayedInStockProducts, selectedIds]
+  );
+  const selectedInStockIds = useMemo(
+    () => selectedItems.filter((p) => p.needsRestock === false).map((p) => p.id),
+    [selectedItems]
+  );
+  const selectedRestockIds = useMemo(
+    () => selectedItems.filter((p) => p.needsRestock !== false).map((p) => p.id),
+    [selectedItems]
+  );
+
+  const showContextualBar =
+    isFocused &&
+    activeSegment === 'in_stock' &&
+    isMultiSelect &&
+    selectedIds.size > 0;
+  const showFab = isAdmin && activeProducts.length > 0 && !showContextualBar;
+
+  const chromeInsets = useBottomChromeInset({ hasFab: showFab });
+
+  // Always clear contextual bar height when hidden or unmounted so bottom chrome never stalls
+  useEffect(() => {
+    if (!showContextualBar) {
+      clearContextualBar();
+    }
+    return () => {
+      clearContextualBar();
+    };
+  }, [showContextualBar, clearContextualBar]);
+
+  const handleContextualBarLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const h = Math.round(event.nativeEvent.layout.height);
+      if (showContextualBar && h > 0) {
+        setContextualBar(h, true);
+      }
+    },
+    [showContextualBar, setContextualBar]
+  );
+
+  const showFeedbackSnackbar = useCallback(
+    (message: string, undoLabel?: string, onUndo?: () => void) => {
+      setSnackbar({
+        visible: true,
+        message,
+        undoLabel,
+        onUndo,
+      });
+    },
+    []
+  );
+
+  const dismissSnackbar = useCallback(() => {
+    setSnackbar(INITIAL_SNACKBAR);
+    if (shoppingError && clearError) {
+      clearError();
+    }
+  }, [shoppingError, clearError]);
+
+  const handleSwitchSegment = useCallback((segment: ShoppingSegment) => {
+    feedbackService.selection();
+    setActiveSegment(segment);
+    setIsMultiSelect(false);
+    setSelectedIds(new Set());
+    setRecentlyRestockedIds(new Set());
+  }, []);
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
+      setRecentlyRestockedIds(new Set());
       if (fetchProducts) {
         await fetchProducts();
       }
@@ -119,571 +301,1565 @@ export const ShoppingListScreen: React.FC<ShoppingListScreenProps> = ({ navigati
     }
   }, [fetchProducts]);
 
-  /**
-   * Dispatches mark-as-purchased for a given product with sound.
-   */
-  const handleMarkPurchased = async (productId: string, productName: string) => {
-    soundService.playPopSound();
-    setActionLoadingId(productId);
-    try {
-      await markAsPurchased(productId);
-      soundService.playPurchaseSound();
-      setSnackbarMessage(
-        t('purchaseSuccess', { name: productName }) ||
-          `✓ Achat validé pour "${productName}" ! Le produit est désormais en stock.`
-      );
-      setSnackbarVisible(true);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : t('purchaseError') || "Erreur lors de l'enregistrement de l'achat.";
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
-    } finally {
-      setActionLoadingId(null);
-    }
-  };
+  const handleOpenProductDetail = useCallback(
+    (productId: string) => {
+      feedbackService.selection();
+      navigation.navigate('ProductDetail', { productId });
+    },
+    [navigation]
+  );
 
-  /**
-   * Dispatches cancel-restock to put an item back in stock immediately.
-   */
-  const handleCancelRestock = async (productId: string, productName: string) => {
-    soundService.playPopSound();
-    setActionLoadingId(productId);
-    try {
-      await cancelRestock(productId);
-      soundService.playSuccessSound();
-      setSnackbarMessage(
-        t('cancelRestockSuccess', { name: productName }) ||
-          `✓ Demande de rachat annulée pour "${productName}".`
-      );
-      setSnackbarVisible(true);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : isEn
-          ? 'Error cancelling restock request.'
-          : 'Erreur lors de l’annulation de la demande.';
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
-    } finally {
-      setActionLoadingId(null);
-    }
-  };
+  const handleUndoPurchase = useCallback(
+    async (productId: string, snapshot: PurchaseUndoSnapshot) => {
+      try {
+        await undoPurchase(productId, snapshot);
+        feedbackService.selection();
+        showFeedbackSnackbar(t('purchaseUndone'));
+      } catch (err: unknown) {
+        feedbackService.error();
+        showFeedbackSnackbar(
+          sanitizeClientError(err, dateLang, t('purchaseError'))
+        );
+      }
+    },
+    [undoPurchase, showFeedbackSnackbar, t, dateLang]
+  );
 
-  /**
-   * Dispatches request-restock for an in-stock product with sound and notification.
-   */
-  const handleRequestRestock = async (productId: string, productName: string) => {
-    soundService.playPopSound();
-    setActionLoadingId(productId);
-    try {
-      await requestRestock(productId, user?.displayName || undefined);
-      soundService.playSuccessSound();
-      setSnackbarMessage(
-        t('restockSuccess') || `Demande de rachat envoyée pour "${productName}" !`
-      );
-      setSnackbarVisible(true);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : t('purchaseError') || "Erreur lors de la demande de réapprovisionnement.";
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
-    } finally {
-      setActionLoadingId(null);
-    }
-  };
+  const handleMarkPurchased = useCallback(
+    async (product: Product) => {
+      if (isPending(product.id)) return;
+      feedbackService.success();
+      try {
+        const snapshot = await markAsPurchased(product.id);
+        showFeedbackSnackbar(
+          t('purchaseSuccess', { name: product.name }),
+          t('undoAction'),
+          () => {
+            void handleUndoPurchase(product.id, snapshot);
+          }
+        );
+      } catch (err: unknown) {
+        feedbackService.error();
+        showFeedbackSnackbar(
+          sanitizeClientError(err, dateLang, t('purchaseError'))
+        );
+      }
+    },
+    [
+      isPending,
+      markAsPurchased,
+      showFeedbackSnackbar,
+      t,
+      handleUndoPurchase,
+      dateLang,
+    ]
+  );
 
-  /**
-   * Renders an individual product card with stock status.
-   */
-  const renderProductItem = ({ item }: { item: Product }) => {
+  const handleCancelRestock = useCallback(
+    async (productId: string, productName: string) => {
+      if (isPending(productId)) return;
+      feedbackService.selection();
+      try {
+        await cancelRestock(productId);
+        setRecentlyRestockedIds((prev) => {
+          if (!prev.has(productId)) return prev;
+          const next = new Set(prev);
+          next.delete(productId);
+          return next;
+        });
+        showFeedbackSnackbar(t('cancelRestockSuccess', { name: productName }));
+      } catch (err: unknown) {
+        feedbackService.error();
+        showFeedbackSnackbar(
+          sanitizeClientError(err, dateLang, t('purchaseError'))
+        );
+      }
+    },
+    [isPending, cancelRestock, showFeedbackSnackbar, t, dateLang]
+  );
+
+  const handleRequestRestock = useCallback(
+    async (product: Product) => {
+      if (isPending(product.id)) return;
+      feedbackService.selection();
+      setRecentlyRestockedIds((prev) => {
+        const next = new Set(prev);
+        next.add(product.id);
+        return next;
+      });
+      try {
+        await requestRestock(product.id, user?.displayName || undefined);
+        showFeedbackSnackbar(
+          t('restockRequestedSingle', { name: product.name }),
+          t('undoAction'),
+          () => {
+            void handleCancelRestock(product.id, product.name);
+          }
+        );
+      } catch (err: unknown) {
+        setRecentlyRestockedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(product.id);
+          return next;
+        });
+        feedbackService.error();
+        showFeedbackSnackbar(
+          sanitizeClientError(err, dateLang, t('purchaseError'))
+        );
+      }
+    },
+    [
+      isPending,
+      requestRestock,
+      user?.displayName,
+      showFeedbackSnackbar,
+      t,
+      handleCancelRestock,
+      dateLang,
+    ]
+  );
+
+  const toggleMultiSelectMode = useCallback(() => {
+    feedbackService.selection();
+    setIsMultiSelect((prev) => {
+      if (prev) {
+        setSelectedIds(new Set());
+      }
+      return !prev;
+    });
+  }, []);
+
+  const toggleItemSelected = useCallback((id: string) => {
+    feedbackService.selection();
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const allInStockSelected =
+    displayedInStockProducts.length > 0 &&
+    selectedIds.size === displayedInStockProducts.length;
+
+  const handleToggleSelectAll = useCallback(() => {
+    feedbackService.selection();
+    if (allInStockSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(displayedInStockProducts.map((p) => p.id)));
+    }
+  }, [allInStockSelected, displayedInStockProducts]);
+
+  const handleBatchRequestRestock = useCallback(async () => {
+    if (selectedInStockIds.length === 0 || batchSubmitting) return;
+    feedbackService.selection();
+    setBatchSubmitting(true);
+    const ids = [...selectedInStockIds];
+    setRecentlyRestockedIds((prev) => {
+      const next = new Set(prev);
+      ids.forEach((id) => next.add(id));
+      return next;
+    });
+
+    try {
+      const senderName = user?.displayName || user?.email || t('roommate');
+      await requestRestockMultiple(ids, senderName);
+      setSelectedIds(new Set());
+      setIsMultiSelect(false);
+      showFeedbackSnackbar(t('restockRequested'), t('undoAction'), () => {
+        void cancelRestockMultiple(ids)
+          .then(() => {
+            setRecentlyRestockedIds((prev) => {
+              const next = new Set(prev);
+              ids.forEach((id) => next.delete(id));
+              return next;
+            });
+            showFeedbackSnackbar(t('cancelRestockMultipleSuccess'));
+          })
+          .catch((err) => {
+            feedbackService.error();
+            showFeedbackSnackbar(
+              sanitizeClientError(err, dateLang, t('purchaseError'))
+            );
+          });
+      });
+    } catch (err: unknown) {
+      setRecentlyRestockedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      feedbackService.error();
+      showFeedbackSnackbar(
+        sanitizeClientError(err, dateLang, t('purchaseError'))
+      );
+    } finally {
+      setBatchSubmitting(false);
+    }
+  }, [
+    selectedInStockIds,
+    batchSubmitting,
+    user?.displayName,
+    user?.email,
+    t,
+    requestRestockMultiple,
+    cancelRestockMultiple,
+    showFeedbackSnackbar,
+    dateLang,
+  ]);
+
+  const handleBatchCancelRestock = useCallback(async () => {
+    if (selectedRestockIds.length === 0 || batchSubmitting) return;
+    feedbackService.selection();
+    setBatchSubmitting(true);
+    const ids = [...selectedRestockIds];
+    try {
+      await cancelRestockMultiple(ids);
+      setRecentlyRestockedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      setSelectedIds(new Set());
+      setIsMultiSelect(false);
+      showFeedbackSnackbar(t('cancelRestockMultipleSuccess'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      showFeedbackSnackbar(
+        sanitizeClientError(err, dateLang, t('purchaseError'))
+      );
+    } finally {
+      setBatchSubmitting(false);
+    }
+  }, [
+    selectedRestockIds,
+    batchSubmitting,
+    cancelRestockMultiple,
+    showFeedbackSnackbar,
+    t,
+    dateLang,
+  ]);
+
+  const renderToBuyCard = (item: Product) => {
     const rotationList = item.rotationOrder || [];
-    const currentBuyerUid = getCurrentAssignee(rotationList, item.currentTurnIndex ?? 0) || null;
-    const isInStock = item.needsRestock === false;
-
-    const isMyTurn = currentBuyerUid === user?.uid;
-    const isMyTurnToBuy = isMyTurn && !isInStock;
-
-    const currentBuyerName = currentBuyerUid
+    const currentBuyerUid =
+      getCurrentAssignee(rotationList, item.currentTurnIndex ?? 0) || null;
+    const isMyTurn = Boolean(currentBuyerUid && currentBuyerUid === user?.uid);
+    const buyerName = currentBuyerUid
       ? isMyTurn
-        ? (t('yourTurn') || 'À toi !')
-        : getMemberName(currentBuyerUid, members)
-      : (t('nobody') || 'Personne');
-
-    const lastBuyerName = item.lastPurchasedBy
-      ? getMemberName(item.lastPurchasedBy, members)
-      : null;
-
-    const isActionRunning = actionLoadingId === item.id;
+        ? t('yourTurn')
+        : getMemberName(currentBuyerUid, members, t('unknownMember'))
+      : t('nobody');
+    const busy = isPending(item.id);
+    const ctaLabel = t('bought');
+    const ctaA11yLabel = isMyTurn
+      ? `${t('markAsPurchased')} — ${item.name}`
+      : `${t('buyForRoommate')} — ${item.name}`;
 
     return (
-      <TouchableOpacity
-        activeOpacity={0.7}
-        onPress={() => {
-          soundService.playPopSound();
-          navigation.navigate('ProductDetail', { productId: item.id });
-        }}
+      <View
+        style={[
+          styles.gridItem,
+          numColumns > 1 && styles.gridItemMulti,
+        ]}
       >
         <View
           style={[
             styles.productCard,
             {
-              backgroundColor: isMyTurnToBuy
-                ? isDark ? 'rgba(16, 185, 129, 0.16)' : 'rgba(16, 185, 129, 0.08)'
-                : tokens.card,
-              borderColor: isMyTurnToBuy
-                ? '#10B981'
-                : !isInStock
-                ? (isDark ? 'rgba(239, 68, 68, 0.35)' : 'rgba(239, 68, 68, 0.25)')
-                : tokens.border,
+              backgroundColor: tokens.surfaceCard,
+              borderColor: isMyTurn ? tokens.success : tokens.borderSubtle,
+              borderWidth: isMyTurn ? 1.5 : 1,
             },
           ]}
         >
-          <View style={styles.cardHeader}>
-            <View style={[styles.productIconBubble, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.04)' }]}>
-              <Text style={styles.productIcon}>{item.icon || '🛒'}</Text>
+          {/* Sibling 1: Tappable card body -> ALWAYS opens ProductDetail (UX-11) */}
+          <Pressable
+            onPress={() => handleOpenProductDetail(item.id)}
+            accessibilityRole="button"
+            accessibilityLabel={`${item.name}, ${
+              isMyTurn ? t('yourTurnToBuy') : `${t('turnLabel')} ${buyerName}`
+            }. ${t('openDetails')}`}
+            style={({ pressed }) => [
+              styles.cardBodyPressable,
+              pressed && { opacity: 0.78 },
+            ]}
+          >
+            <View
+              style={[
+                styles.iconBubble,
+                {
+                  backgroundColor: isMyTurn ? tokens.successSoft : tokens.bg,
+                },
+              ]}
+              importantForAccessibility="no-hide-descendants"
+            >
+              <Text style={styles.iconEmoji}>{item.icon || '🛒'}</Text>
             </View>
-            <View style={styles.titleArea}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingRight: 4 }}>
-                <Text variant="titleMedium" style={[styles.productName, { color: tokens.text, flex: 1, marginRight: 6 }]}>
-                  {item.name}
-                </Text>
-                <Chip
-                  compact
-                  style={{
-                    backgroundColor: isInStock
-                      ? (isDark ? 'rgba(16, 185, 129, 0.16)' : '#ECFDF5')
-                      : (isDark ? 'rgba(239, 68, 68, 0.16)' : '#FEF2F2'),
-                    borderRadius: 12,
-                    height: 22,
-                  }}
-                  textStyle={{
-                    color: isInStock ? '#10B981' : '#EF4444',
-                    fontWeight: '800',
-                    fontSize: 10,
-                  }}
-                >
-                  {isInStock ? `✓ ${t('inStock') || 'En stock'}` : `⚠️ ${t('toBuy') || 'À acheter'}`}
-                </Chip>
-              </View>
 
-              {item.comment ? (
-                <Text
-                  variant="bodySmall"
-                  style={{ color: tokens.accent, marginTop: 1, fontStyle: 'italic' }}
-                  numberOfLines={2}
-                >
-                  💬 {item.comment}
-                </Text>
-              ) : null}
-
+            <View style={styles.cardInfo}>
               <Text
-                variant="bodyMedium"
+                style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}
+                numberOfLines={2}
+              >
+                {item.name}
+              </Text>
+
+              <View
                 style={[
-                  styles.turnText,
-                  { color: isMyTurnToBuy ? '#10B981' : tokens.textSecondary },
+                  styles.turnPill,
+                  {
+                    backgroundColor: isMyTurn ? tokens.successSoft : tokens.bg,
+                  },
                 ]}
               >
-                {isInStock ? (t('nextTurn') || 'Prochain tour :') : (t('turnLabel') || 'Tour :')}{' '}
-                <Text style={{ fontWeight: '800', color: isMyTurnToBuy ? '#10B981' : tokens.text }}>
-                  {currentBuyerName} {isMyTurnToBuy ? '👈' : ''}
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    {
+                      color: isMyTurn ? tokens.success : tokens.textSecondary,
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {isMyTurn ? t('yourTurn') : `${t('turnLabel')} ${buyerName}`}
                 </Text>
-              </Text>
-            </View>
-
-            {isMyTurnToBuy && (
-              <View style={{ flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
-                <Button
-                  mode="contained"
-                  buttonColor="#10B981"
-                  loading={isActionRunning}
-                  disabled={isActionRunning}
-                  onPress={() => handleMarkPurchased(item.id, item.name)}
-                  style={styles.boughtButton}
-                  labelStyle={styles.boughtButtonLabel}
-                >
-                  {t('bought') || 'ACHETÉ ✓'}
-                </Button>
-                <Button
-                  mode="text"
-                  compact
-                  textColor={tokens.textSecondary}
-                  loading={isActionRunning}
-                  disabled={isActionRunning}
-                  onPress={() => handleCancelRestock(item.id, item.name)}
-                  style={{ margin: 0, padding: 0 }}
-                  labelStyle={{ fontSize: 11, fontWeight: '700' }}
-                >
-                  {t('alreadyInStock') || 'Déjà en stock'}
-                </Button>
               </View>
-            )}
+            </View>
+          </Pressable>
 
-            {!isInStock && !isMyTurnToBuy && (
-              <Button
-                mode="outlined"
-                textColor="#10B981"
-                loading={isActionRunning}
-                disabled={isActionRunning}
-                onPress={() => handleCancelRestock(item.id, item.name)}
-                style={[styles.boughtButton, { borderColor: 'rgba(16, 185, 129, 0.45)', borderRadius: 14 }]}
-                labelStyle={{ fontSize: 11, fontWeight: '800' }}
-                compact
-              >
-                {t('cancelRestockBtn') || 'Remettre en stock'}
-              </Button>
-            )}
-
-            {isInStock && (
-              <Button
-                mode="outlined"
-                textColor="#EF4444"
-                loading={isActionRunning}
-                disabled={isActionRunning}
-                onPress={() => handleRequestRestock(item.id, item.name)}
-                style={[styles.boughtButton, { borderColor: 'rgba(239, 68, 68, 0.35)', borderRadius: 14 }]}
-                labelStyle={{ fontSize: 11, fontWeight: '800' }}
-                compact
-              >
-                {t('signalEmpty') || 'Épuisé'}
-              </Button>
-            )}
-          </View>
-
-          {/* Last Purchase Information */}
-          <View style={[styles.cardFooter, { borderTopColor: tokens.border }]}>
-            <Text variant="bodySmall" style={[styles.lastPurchaseText, { color: tokens.textSecondary }]}>
-              🕒 {t('lastPurchase') || 'Dernier achat :'}{' '}
-              {item.lastPurchasedAt
-                ? `${formatDate(item.lastPurchasedAt, isEn)}${lastBuyerName ? ` ${t('by') || 'par'} ${lastBuyerName}` : ''}`
-                : (t('noPurchaseRecord') || 'Aucun enregistrement')}
+          {/* Sibling 2: Dedicated dominant CTA (NO nested TouchableOpacity!) */}
+          <Pressable
+            onPress={() => void handleMarkPurchased(item)}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel={ctaA11yLabel}
+            accessibilityState={{ disabled: busy, busy }}
+            style={({ pressed }) => [
+              styles.boughtCta,
+              {
+                backgroundColor: tokens.success,
+                opacity: busy ? 0.6 : pressed ? 0.88 : 1,
+              },
+            ]}
+          >
+            <MaterialCommunityIcons
+              name="check"
+              size={18}
+              color={tokens.onSuccess}
+              importantForAccessibility="no"
+            />
+            <Text
+              style={[
+                TYPOGRAPHY.caption,
+                styles.ctaLabelText,
+                { color: tokens.onSuccess },
+              ]}
+              numberOfLines={1}
+            >
+              {ctaLabel}
             </Text>
-          </View>
+          </Pressable>
         </View>
-      </TouchableOpacity>
+      </View>
     );
   };
 
-  return (
-    <View style={[styles.container, { backgroundColor: tokens.bg }]}>
-      <View style={styles.contentWrapper}>
-        {/* Admin Action Bar */}
-        {isAdmin && (
-          <View style={[styles.adminBar, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.adminBarTitle, { color: tokens.accent }]}>{t('adminShoppingTitle')}</Text>
-              <Text style={[styles.adminBarSub, { color: tokens.textSecondary }]}>
-                {t('adminShoppingSub')}
+  const renderInStockCard = (item: Product) => {
+    const rotationList = item.rotationOrder || [];
+    const nextBuyerUid =
+      getCurrentAssignee(rotationList, item.currentTurnIndex ?? 0) || null;
+    const isMyNextTurn = Boolean(nextBuyerUid && nextBuyerUid === user?.uid);
+    const nextBuyerName = nextBuyerUid
+      ? isMyNextTurn
+        ? t('you')
+        : getMemberName(nextBuyerUid, members, t('unknownMember'))
+      : t('nobody');
+
+    const isInStock = item.needsRestock === false;
+    const isSelected = selectedIds.has(item.id);
+    const busy = isPending(item.id);
+    const lastDateStr = item.lastPurchasedAt
+      ? formatShortDate(item.lastPurchasedAt, dateLang)
+      : '';
+
+    return (
+      <View
+        style={[
+          styles.gridItem,
+          numColumns > 1 && styles.gridItemMulti,
+        ]}
+      >
+        <View
+          style={[
+            styles.productCard,
+            styles.inStockCardLayout,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: isSelected
+                ? tokens.primary
+                : !isInStock
+                  ? tokens.warning
+                  : tokens.borderSubtle,
+              borderWidth: isSelected || !isInStock ? 1.5 : 1,
+            },
+          ]}
+        >
+          <View style={styles.inStockTopRow}>
+            {/* Sibling 1 (when multi-select): Dedicated 48x48 checkbox */}
+            {isMultiSelect && (
+              <Pressable
+                onPress={() => toggleItemSelected(item.id)}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: isSelected }}
+                accessibilityLabel={item.name}
+                style={styles.checkboxHitTarget}
+              >
+                <MaterialCommunityIcons
+                  name={isSelected ? 'checkbox-marked' : 'checkbox-blank-outline'}
+                  size={24}
+                  color={isSelected ? tokens.primary : tokens.textSecondary}
+                  importantForAccessibility="no"
+                />
+              </Pressable>
+            )}
+
+            {/* Sibling 2: Tappable card body -> ALWAYS opens ProductDetail (UX-11) */}
+            <Pressable
+              onPress={() => handleOpenProductDetail(item.id)}
+              accessibilityRole="button"
+              accessibilityLabel={`${item.name}, ${
+                isInStock ? t('inStock') : t('itemToRepurchase')
+              }, ${t('nextTurn')} ${nextBuyerName}. ${t('openDetails')}`}
+              style={({ pressed }) => [
+                styles.cardBodyPressable,
+                pressed && { opacity: 0.78 },
+              ]}
+            >
+              <View
+                style={[styles.iconBubble, { backgroundColor: tokens.bg }]}
+                importantForAccessibility="no-hide-descendants"
+              >
+                <Text style={styles.iconEmoji}>{item.icon || '🛒'}</Text>
+              </View>
+
+              <View style={styles.cardInfo}>
+                <View style={styles.inStockTitleRow}>
+                  <Text
+                    style={[
+                      TYPOGRAPHY.subtitle,
+                      styles.flexShrinkText,
+                      { color: tokens.text },
+                    ]}
+                    numberOfLines={2}
+                  >
+                    {item.name}
+                  </Text>
+                  {!isInStock && (
+                    <View
+                      style={[
+                        styles.statusBadge,
+                        { backgroundColor: tokens.warningSoft },
+                      ]}
+                    >
+                      <Text
+                        style={[TYPOGRAPHY.caption, { color: tokens.warning }]}
+                        numberOfLines={1}
+                      >
+                        {t('itemToRepurchase')}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                <Text
+                  style={[TYPOGRAPHY.caption, { color: tokens.textSecondary }]}
+                  numberOfLines={2}
+                >
+                  {t('nextTurn')} {nextBuyerName}
+                  {lastDateStr ? ` · ${t('lastPurchase')} ${lastDateStr}` : ''}
+                </Text>
+              </View>
+            </Pressable>
+          </View>
+
+          {/* Sibling 3 (when not multi-select): Dedicated 1-tap restock / cancel CTA */}
+          {!isMultiSelect && (
+            <Pressable
+              onPress={() =>
+                isInStock
+                  ? void handleRequestRestock(item)
+                  : void handleCancelRestock(item.id, item.name)
+              }
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel={`${
+                isInStock ? t('signalEmpty') : t('cancelRestock')
+              } — ${item.name}`}
+              accessibilityState={{ disabled: busy, busy }}
+              style={({ pressed }) => [
+                styles.stockActionButton,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: isInStock ? tokens.error : tokens.success,
+                  opacity: busy ? 0.55 : pressed ? 0.8 : 1,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name={isInStock ? 'bell-alert-outline' : 'undo-variant'}
+                size={18}
+                color={isInStock ? tokens.error : tokens.success}
+                importantForAccessibility="no"
+              />
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  styles.ctaLabelText,
+                  { color: isInStock ? tokens.error : tokens.success },
+                ]}
+                numberOfLines={2}
+              >
+                {isInStock ? t('signalEmpty') : t('cancelRestock')}
               </Text>
+            </Pressable>
+          )}
+        </View>
+      </View>
+    );
+  };
+
+  const renderEmptyState = () => {
+    if (loading && !refreshing && activeProducts.length === 0) {
+      return <CardListSkeleton count={4} variant="card" />;
+    }
+
+    // Case 1: 0 active products in flatshare
+    if (activeProducts.length === 0) {
+      return (
+        <View
+          style={[
+            styles.emptyCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: tokens.borderSubtle,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.emptyIconCircle,
+              { backgroundColor: tokens.primarySoft },
+            ]}
+            importantForAccessibility="no-hide-descendants"
+          >
+            <MaterialCommunityIcons
+              name="cart-outline"
+              size={32}
+              color={tokens.primary}
+            />
+          </View>
+          <Text
+            style={[
+              TYPOGRAPHY.title,
+              styles.emptyTitle,
+              { color: tokens.text },
+            ]}
+          >
+            {t('noProducts')}
+          </Text>
+          <Text
+            style={[
+              TYPOGRAPHY.body,
+              styles.emptySubtitle,
+              { color: tokens.textSecondary },
+            ]}
+          >
+            {isAdmin ? t('noProductsAdminSub') : t('noProductsMemberSub')}
+          </Text>
+          {isAdmin && (
+            <Pressable
+              onPress={() => {
+                feedbackService.selection();
+                navigation.navigate('AddProduct');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={t('addFirstProduct')}
+              style={({ pressed }) => [
+                styles.emptyPrimaryBtn,
+                {
+                  backgroundColor: tokens.primary,
+                  opacity: pressed ? 0.88 : 1,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="plus"
+                size={20}
+                color={tokens.onPrimary}
+                importantForAccessibility="no"
+              />
+              <Text
+                style={[
+                  TYPOGRAPHY.subtitle,
+                  { color: tokens.onPrimary },
+                ]}
+              >
+                {t('addFirstProduct')}
+              </Text>
+            </Pressable>
+          )}
+        </View>
+      );
+    }
+
+    // Case 2: `À acheter` filtered to "Mon tour" has 0 items, while roommates have turns
+    if (
+      activeSegment === 'to_buy' &&
+      toBuyFilter === 'mine' &&
+      toBuyProducts.length > 0
+    ) {
+      return (
+        <View
+          style={[
+            styles.emptyCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: tokens.borderSubtle,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.emptyIconCircle,
+              { backgroundColor: tokens.successSoft },
+            ]}
+            importantForAccessibility="no-hide-descendants"
+          >
+            <MaterialCommunityIcons
+              name="check-circle-outline"
+              size={32}
+              color={tokens.success}
+            />
+          </View>
+          <Text
+            style={[
+              TYPOGRAPHY.title,
+              styles.emptyTitle,
+              { color: tokens.text },
+            ]}
+          >
+            {t('emptyAllDoneTitle')}
+          </Text>
+          <Text
+            style={[
+              TYPOGRAPHY.body,
+              styles.emptySubtitle,
+              { color: tokens.textSecondary },
+            ]}
+          >
+            {t('emptyAllDoneSub')}
+          </Text>
+          <Pressable
+            onPress={() => {
+              feedbackService.selection();
+              setToBuyFilter('all');
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('allFilter')} (${toBuyProducts.length})`}
+            style={({ pressed }) => [
+              styles.emptySecondaryBtn,
+              {
+                borderColor: tokens.primary,
+                opacity: pressed ? 0.8 : 1,
+              },
+            ]}
+          >
+            <Text style={[TYPOGRAPHY.subtitle, { color: tokens.primary }]}>
+              {t('allFilter')} ({toBuyProducts.length})
+            </Text>
+          </Pressable>
+        </View>
+      );
+    }
+
+    // Case 3: `À acheter` is empty because everything is in stock (ZERO double emoji!)
+    if (activeSegment === 'to_buy' && inStockProducts.length > 0) {
+      return (
+        <View
+          style={[
+            styles.emptyCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: tokens.borderSubtle,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.emptyIconCircle,
+              { backgroundColor: tokens.successSoft },
+            ]}
+            importantForAccessibility="no-hide-descendants"
+          >
+            <MaterialCommunityIcons
+              name="check-circle-outline"
+              size={32}
+              color={tokens.success}
+            />
+          </View>
+          <Text
+            style={[
+              TYPOGRAPHY.title,
+              styles.emptyTitle,
+              { color: tokens.text },
+            ]}
+          >
+            {t('emptyAllDoneTitle')}
+          </Text>
+          <Text
+            style={[
+              TYPOGRAPHY.body,
+              styles.emptySubtitle,
+              { color: tokens.textSecondary },
+            ]}
+          >
+            {t('allInStockSub')}
+          </Text>
+          <Pressable
+            onPress={() => handleSwitchSegment('in_stock')}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('viewInStock')} (${inStockProducts.length})`}
+            style={({ pressed }) => [
+              styles.emptySecondaryBtn,
+              {
+                borderColor: tokens.primary,
+                opacity: pressed ? 0.8 : 1,
+              },
+            ]}
+          >
+            <Text style={[TYPOGRAPHY.subtitle, { color: tokens.primary }]}>
+              {t('viewInStock')} ({inStockProducts.length})
+            </Text>
+          </Pressable>
+        </View>
+      );
+    }
+
+    // Case 4: `En stock` is empty while items are in `À acheter`
+    return (
+      <View
+        style={[
+          styles.emptyCard,
+          {
+            backgroundColor: tokens.surfaceCard,
+            borderColor: tokens.borderSubtle,
+          },
+        ]}
+      >
+        <View
+          style={[
+            styles.emptyIconCircle,
+            { backgroundColor: tokens.primarySoft },
+          ]}
+          importantForAccessibility="no-hide-descendants"
+        >
+          <MaterialCommunityIcons
+            name="package-variant"
+            size={32}
+            color={tokens.primary}
+          />
+        </View>
+        <Text
+          style={[
+            TYPOGRAPHY.title,
+            styles.emptyTitle,
+            { color: tokens.text },
+          ]}
+        >
+          {t('noInventory')}
+        </Text>
+        <Text
+          style={[
+            TYPOGRAPHY.body,
+            styles.emptySubtitle,
+            { color: tokens.textSecondary },
+          ]}
+        >
+          {t('noInventorySub')}
+        </Text>
+        {toBuyProducts.length > 0 && (
+          <Pressable
+            onPress={() => handleSwitchSegment('to_buy')}
+            accessibilityRole="button"
+            accessibilityLabel={`${t('viewToBuy')} (${toBuyProducts.length})`}
+            style={({ pressed }) => [
+              styles.emptySecondaryBtn,
+              {
+                borderColor: tokens.primary,
+                opacity: pressed ? 0.8 : 1,
+              },
+            ]}
+          >
+            <Text style={[TYPOGRAPHY.subtitle, { color: tokens.primary }]}>
+              {t('viewToBuy')} ({toBuyProducts.length})
+            </Text>
+          </Pressable>
+        )}
+      </View>
+    );
+  };
+
+  const myTurnLabel = isEn ? 'My turn' : 'Mon tour';
+  const selectedCountLabel =
+    selectedIds.size === 1
+      ? t('selectedCountOne')
+      : t('selectedCountMany', { count: selectedIds.size });
+
+  const snackbarText = snackbar.visible
+    ? snackbar.message
+    : shoppingError || '';
+
+  return (
+    <View style={[styles.root, { backgroundColor: tokens.bg }]}>
+      <AppHeader title={t('tabCourses')} rightSlot={<NotificationBell />} />
+
+      <SafeAreaView edges={['left', 'right']} style={styles.flexOne}>
+        <View
+          style={[
+            styles.contentContainer,
+            {
+              maxWidth: contentMaxWidth,
+              paddingHorizontal: horizontalPadding,
+            },
+          ]}
+        >
+          <PwaGuidanceBanner compact />
+
+          {/* High-contrast 2-Segment Control: À acheter (N) | En stock (N) */}
+          <View
+            accessibilityRole="tablist"
+            style={[
+              styles.segmentTrack,
+              {
+                backgroundColor: tokens.surfaceCard,
+                borderColor: tokens.borderSubtle,
+              },
+            ]}
+          >
+            <Pressable
+              onPress={() => handleSwitchSegment('to_buy')}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeSegment === 'to_buy' }}
+              accessibilityLabel={`${t('segmentToBuy')} (${toBuyProducts.length})`}
+              style={[
+                styles.segmentTab,
+                activeSegment === 'to_buy' && {
+                  backgroundColor: tokens.primary,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  TYPOGRAPHY.subtitle,
+                  styles.segmentTabLabel,
+                  {
+                    color:
+                      activeSegment === 'to_buy'
+                        ? tokens.onPrimary
+                        : tokens.textSecondary,
+                  },
+                ]}
+                numberOfLines={2}
+              >
+                {t('segmentToBuy')} ({toBuyProducts.length})
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => handleSwitchSegment('in_stock')}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeSegment === 'in_stock' }}
+              accessibilityLabel={`${t('segmentInStock')} (${inStockProducts.length})`}
+              style={[
+                styles.segmentTab,
+                activeSegment === 'in_stock' && {
+                  backgroundColor: tokens.primary,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  TYPOGRAPHY.subtitle,
+                  styles.segmentTabLabel,
+                  {
+                    color:
+                      activeSegment === 'in_stock'
+                        ? tokens.onPrimary
+                        : tokens.textSecondary,
+                  },
+                ]}
+                numberOfLines={2}
+              >
+                {t('segmentInStock')} ({inStockProducts.length})
+              </Text>
+            </Pressable>
+          </View>
+
+          {/* Contextual Controls Row */}
+          {activeSegment === 'to_buy' && toBuyProducts.length > 0 && (
+            <View style={styles.controlsRow}>
+              <Pressable
+                onPress={() => {
+                  feedbackService.selection();
+                  setToBuyFilter('mine');
+                }}
+                accessibilityRole="button"
+                accessibilityState={{ selected: toBuyFilter === 'mine' }}
+                accessibilityLabel={`${myTurnLabel} (${myTurnToBuyCount})`}
+                style={[
+                  styles.filterPill,
+                  {
+                    backgroundColor:
+                      toBuyFilter === 'mine'
+                        ? tokens.pillActiveBg
+                        : tokens.surfaceCard,
+                    borderColor:
+                      toBuyFilter === 'mine'
+                        ? tokens.primary
+                        : tokens.borderSubtle,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    {
+                      color:
+                        toBuyFilter === 'mine'
+                          ? tokens.pillActiveText
+                          : tokens.textSecondary,
+                    },
+                  ]}
+                >
+                  {myTurnLabel} ({myTurnToBuyCount})
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  feedbackService.selection();
+                  setToBuyFilter('all');
+                }}
+                accessibilityRole="button"
+                accessibilityState={{ selected: toBuyFilter === 'all' }}
+                accessibilityLabel={`${t('allFilter')} (${toBuyProducts.length})`}
+                style={[
+                  styles.filterPill,
+                  {
+                    backgroundColor:
+                      toBuyFilter === 'all'
+                        ? tokens.pillActiveBg
+                        : tokens.surfaceCard,
+                    borderColor:
+                      toBuyFilter === 'all'
+                        ? tokens.primary
+                        : tokens.borderSubtle,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    {
+                      color:
+                        toBuyFilter === 'all'
+                          ? tokens.pillActiveText
+                          : tokens.textSecondary,
+                    },
+                  ]}
+                >
+                  {t('allFilter')} ({toBuyProducts.length})
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
+          {activeSegment === 'in_stock' && displayedInStockProducts.length > 0 && (
+            <View style={styles.inStockControlsRow}>
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  styles.stockHintText,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {isMultiSelect ? selectedCountLabel : t('stockHint')}
+              </Text>
+
+              <View style={styles.inStockControlButtons}>
+                {isMultiSelect && (
+                  <Pressable
+                    onPress={handleToggleSelectAll}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      allInStockSelected ? t('deselectAll') : t('selectAll')
+                    }
+                    style={[
+                      styles.filterPill,
+                      {
+                        backgroundColor: tokens.surfaceCard,
+                        borderColor: tokens.borderSubtle,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[TYPOGRAPHY.caption, { color: tokens.primary }]}
+                    >
+                      {allInStockSelected ? t('deselectAll') : t('selectAll')}
+                    </Text>
+                  </Pressable>
+                )}
+
+                <Pressable
+                  onPress={toggleMultiSelectMode}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isMultiSelect }}
+                  accessibilityLabel={
+                    isMultiSelect ? t('cancel') : t('selectMode')
+                  }
+                  style={[
+                    styles.filterPill,
+                    {
+                      backgroundColor: isMultiSelect
+                        ? tokens.pillActiveBg
+                        : tokens.surfaceCard,
+                      borderColor: isMultiSelect
+                        ? tokens.primary
+                        : tokens.borderSubtle,
+                    },
+                  ]}
+                >
+                  <MaterialCommunityIcons
+                    name={
+                      isMultiSelect
+                        ? 'close'
+                        : 'checkbox-multiple-marked-outline'
+                    }
+                    size={16}
+                    color={
+                      isMultiSelect ? tokens.pillActiveText : tokens.primary
+                    }
+                    importantForAccessibility="no"
+                  />
+                  <Text
+                    style={[
+                      TYPOGRAPHY.caption,
+                      {
+                        color: isMultiSelect
+                          ? tokens.pillActiveText
+                          : tokens.primary,
+                      },
+                    ]}
+                  >
+                    {isMultiSelect ? t('cancel') : t('selectMode')}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+
+          {/* Product List (1 col on Compact, 2 cols on Medium/Expanded) */}
+          <FlatList
+            key={`courses-grid-${numColumns}`}
+            data={displayedProducts}
+            numColumns={numColumns}
+            keyExtractor={(item) => item.id}
+            renderItem={({ item }) =>
+              activeSegment === 'to_buy'
+                ? renderToBuyCard(item)
+                : renderInStockCard(item)
+            }
+            columnWrapperStyle={numColumns > 1 ? styles.columnWrapper : undefined}
+            ItemSeparatorComponent={() => (
+              <View style={{ height: SPACING.md }} />
+            )}
+            contentContainerStyle={[
+              styles.listContent,
+              { paddingBottom: chromeInsets.scrollContentPaddingBottom },
+            ]}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={() => void handleRefresh()}
+                tintColor={tokens.primary}
+                colors={[tokens.primary]}
+              />
+            }
+            ListEmptyComponent={renderEmptyState}
+          />
+        </View>
+      </SafeAreaView>
+
+      {/* Contextual Multi-Select Action Bar (replaces Tab Bar on Compact, reports height to BottomChromeStore) */}
+      {showContextualBar && (
+        <View
+          onLayout={handleContextualBarLayout}
+          style={[
+            styles.contextualBarWrapper,
+            {
+              bottom: chromeInsets.contextualBarBottom,
+              paddingLeft: Math.max(insets.left, horizontalPadding),
+              paddingRight: Math.max(insets.right, horizontalPadding),
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.contextualBar,
+              {
+                maxWidth: contentMaxWidth,
+                backgroundColor: tokens.surfaceElevated,
+                borderColor: tokens.borderSubtle,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                TYPOGRAPHY.subtitle,
+                styles.contextualCount,
+                { color: tokens.text },
+              ]}
+            >
+              {selectedCountLabel}
+            </Text>
+
+            <View style={styles.contextualActions}>
+              {selectedRestockIds.length > 0 && (
+                <Pressable
+                  onPress={() => void handleBatchCancelRestock()}
+                  disabled={batchSubmitting}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('putBackInStock')}
+                  accessibilityState={{
+                    disabled: batchSubmitting,
+                    busy: batchSubmitting,
+                  }}
+                  style={({ pressed }) => [
+                    styles.contextualBtn,
+                    {
+                      backgroundColor: tokens.success,
+                      opacity: batchSubmitting ? 0.6 : pressed ? 0.88 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      TYPOGRAPHY.caption,
+                      styles.ctaLabelText,
+                      { color: tokens.onSuccess },
+                    ]}
+                  >
+                    {t('putBackInStock')}
+                  </Text>
+                </Pressable>
+              )}
+
+              {selectedInStockIds.length > 0 && (
+                <Pressable
+                  onPress={() => void handleBatchRequestRestock()}
+                  disabled={batchSubmitting}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('requestRestockBtn')}
+                  accessibilityState={{
+                    disabled: batchSubmitting,
+                    busy: batchSubmitting,
+                  }}
+                  style={({ pressed }) => [
+                    styles.contextualBtn,
+                    {
+                      backgroundColor: tokens.primary,
+                      opacity: batchSubmitting ? 0.6 : pressed ? 0.88 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      TYPOGRAPHY.caption,
+                      styles.ctaLabelText,
+                      { color: tokens.onPrimary },
+                    ]}
+                  >
+                    {t('requestRestockBtn')}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           </View>
-        )}
+        </View>
+      )}
 
-        {/* PWA Guidance Banner */}
-        <PwaGuidanceBanner compact />
-
-        {/* Filter Chips: À acheter / En stock / Tous */}
-        {products.length > 0 && (
-          <View style={styles.filterChipsRow}>
-            <Chip
-              selected={filter === 'toBuy'}
-              onPress={() => {
-                soundService.playPopSound();
-                setFilter('toBuy');
-              }}
-              style={[
-                styles.filterChip,
-                filter === 'toBuy' && { backgroundColor: tokens.primary },
-              ]}
-              textStyle={{
-                color: filter === 'toBuy' ? '#FFFFFF' : tokens.text,
-                fontWeight: '700',
-                fontSize: 12,
-              }}
-              compact
-            >
-              {t('toBuy') || 'À acheter'} ({toBuyProducts.length})
-            </Chip>
-
-            <Chip
-              selected={filter === 'inStock'}
-              onPress={() => {
-                soundService.playPopSound();
-                setFilter('inStock');
-              }}
-              style={[
-                styles.filterChip,
-                filter === 'inStock' && { backgroundColor: tokens.primary },
-              ]}
-              textStyle={{
-                color: filter === 'inStock' ? '#FFFFFF' : tokens.text,
-                fontWeight: '700',
-                fontSize: 12,
-              }}
-              compact
-            >
-              {t('inStock') || 'En stock'} ({inStockProducts.length})
-            </Chip>
-
-            <Chip
-              selected={filter === 'all'}
-              onPress={() => {
-                soundService.playPopSound();
-                setFilter('all');
-              }}
-              style={[
-                styles.filterChip,
-                filter === 'all' && { backgroundColor: tokens.primary },
-              ]}
-              textStyle={{
-                color: filter === 'all' ? '#FFFFFF' : tokens.text,
-                fontWeight: '700',
-                fontSize: 12,
-              }}
-              compact
-            >
-              {isEn ? 'All' : 'Tous'} ({products.length})
-            </Chip>
-          </View>
-        )}
-
-        {/* Product FlatList */}
-        <FlatList
-          data={displayedProducts}
-          keyExtractor={(item) => item.id}
-          renderItem={renderProductItem}
-          contentContainerStyle={[styles.listContainer, { paddingBottom: 160 + insets.bottom }]}
-          ItemSeparatorComponent={() => <View style={{ height: spacing.sm }} />}
-          showsVerticalScrollIndicator={false}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={handleRefresh}
-              tintColor={tokens.accent}
-              colors={[tokens.accent]}
-            />
-          }
-          ListEmptyComponent={
-            loading && !refreshing ? (
-              <ActivityIndicator style={styles.centered} size="large" color={tokens.accent} />
-            ) : filter === 'toBuy' && inStockProducts.length > 0 ? (
-              <View style={[styles.emptyCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-                <Text style={styles.emptyIcon}>🎉</Text>
-                <Text variant="titleMedium" style={[styles.emptyTitle, { color: tokens.text }]}>
-                  {t('inStock') || 'En stock'}
-                </Text>
-                <Text variant="bodySmall" style={[styles.emptySubtitle, { color: tokens.textSecondary }]}>
-                  {t('allInStockSub') || 'Tous les produits partagés sont actuellement en stock ! 🎉'}
-                </Text>
-                <Button
-                  mode="outlined"
-                  textColor={tokens.primary}
-                  style={{ marginTop: spacing.md, borderRadius: 20 }}
-                  onPress={() => {
-                    soundService.playPopSound();
-                    setFilter('inStock');
-                  }}
-                >
-                  {t('inStock') || 'En stock'} ({inStockProducts.length})
-                </Button>
-              </View>
-            ) : (
-              <View style={[styles.emptyCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-                <Text style={styles.emptyIcon}>🛒</Text>
-                <Text variant="titleMedium" style={[styles.emptyTitle, { color: tokens.text }]}>
-                  {t('noProducts') || 'Aucun produit dans la liste'}
-                </Text>
-                <Text variant="bodySmall" style={[styles.emptySubtitle, { color: tokens.textSecondary }]}>
-                  {isAdmin
-                    ? (t('noProductsAdminSub') || "Appuyez sur le bouton '+ Produit' ci-dessus pour ajouter le papier toilette, le liquide vaisselle, etc.")
-                    : (t('noProductsMemberSub') || "Votre administrateur n'a pas encore ajouté de produits partagés.")}
-                </Text>
-                {isAdmin && (
-                  <Button
-                    mode="contained"
-                    buttonColor={tokens.accent}
-                    style={{ marginTop: spacing.md, borderRadius: 20 }}
-                    onPress={() => {
-                      soundService.playPopSound();
-                      navigation.navigate('AddProduct');
-                    }}
-                  >
-                    + {t('product')}
-                  </Button>
-                )}
-              </View>
-            )
-          }
-        />
-      </View>
-
-      {/* Floating Action Button for Admin */}
-      {isAdmin && (
+      {/* Single Admin FAB positioned strictly via useBottomChromeInset */}
+      {showFab && (
         <FAB
           icon="plus"
-          label={t('product') || 'Produit'}
-          style={[styles.fab, { backgroundColor: tokens.accent, bottom: 104 + insets.bottom }]}
-          color="#FFFFFF"
+          label={t('product')}
+          accessibilityLabel={t('addProductTitle')}
+          color={tokens.onPrimary}
+          style={[
+            styles.fab,
+            {
+              backgroundColor: tokens.primary,
+              bottom: chromeInsets.fabBottom,
+              right: Math.max(insets.right, horizontalPadding),
+            },
+          ]}
           onPress={() => {
-            soundService.playPopSound();
+            feedbackService.selection();
             navigation.navigate('AddProduct');
           }}
         />
       )}
 
-      {/* Snackbar feedback - floats cleanly above the bottom navigation bar */}
+      {/* High-contrast 5s Undo Snackbar positioned cleanly above FAB & bottom chrome */}
       <Snackbar
-        visible={snackbarVisible || Boolean(shoppingError)}
-        onDismiss={() => {
-          setSnackbarVisible(false);
-          setSnackbarMessage(null);
-        }}
-        duration={3500}
-        wrapperStyle={{ bottom: 88 + insets.bottom, zIndex: 99999 }}
-        style={{
-          backgroundColor: isDark ? 'rgba(30, 41, 59, 0.98)' : 'rgba(15, 23, 42, 0.96)',
-          borderRadius: 18,
-          shadowColor: '#000',
-          shadowOffset: { width: 0, height: 4 },
-          shadowOpacity: 0.3,
-          shadowRadius: 8,
-          elevation: 10,
+        visible={snackbar.visible || Boolean(shoppingError)}
+        onDismiss={dismissSnackbar}
+        duration={5000}
+        action={
+          snackbar.visible && snackbar.undoLabel && snackbar.onUndo
+            ? {
+                label: snackbar.undoLabel,
+                textColor: DARK_TOKENS.primary,
+                onPress: () => {
+                  const fn = snackbar.onUndo;
+                  dismissSnackbar();
+                  fn?.();
+                },
+              }
+            : undefined
+        }
+        wrapperStyle={[
+          styles.snackbarWrapper,
+          {
+            bottom: chromeInsets.snackbarBottom,
+            left: Math.max(insets.left, SPACING.sm),
+            right: Math.max(insets.right, SPACING.sm),
+          },
+        ]}
+        style={[
+          styles.snackbarSurface,
+          { backgroundColor: tokens.snackbarBg },
+        ]}
+        theme={{
+          colors: {
+            inverseSurface: tokens.snackbarBg,
+            inverseOnSurface: tokens.snackbarText,
+            inversePrimary: DARK_TOKENS.primary,
+          },
         }}
       >
-        {snackbarMessage || shoppingError || ''}
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[TYPOGRAPHY.body, styles.snackbarText, { color: tokens.snackbarText }]}
+        >
+          {snackbarText}
+        </Text>
       </Snackbar>
     </View>
   );
 };
 
+const SEGMENT_TRACK_PADDING = 4;
+
 const styles = StyleSheet.create({
-  container: {
+  root: {
     flex: 1,
   },
-  contentWrapper: {
+  flexOne: {
+    flex: 1,
+  },
+  contentContainer: {
     flex: 1,
     width: '100%',
-    maxWidth: 600,
     alignSelf: 'center',
   },
-  adminBar: {
-    marginHorizontal: spacing.md,
-    marginTop: spacing.sm,
-    padding: spacing.md,
-    borderRadius: 20,
+  segmentTrack: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    padding: SEGMENT_TRACK_PADDING,
+    borderRadius: RADII.lg,
     borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: SPACING.xs,
+    marginTop: SPACING.xs,
+    marginBottom: SPACING.md,
   },
-  adminBarTitle: {
-    fontWeight: '800',
-    fontSize: 13,
-  },
-  adminBarSub: {
-    fontSize: 12,
-    marginTop: 2,
-  },
-  filterChipsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginHorizontal: spacing.md,
-    marginTop: spacing.sm,
-    marginBottom: spacing.xs,
-  },
-  filterChip: {
-    borderRadius: 16,
-    height: 32,
-  },
-  addBtnTop: {
-    borderRadius: 16,
-  },
-  listContainer: {
-    padding: spacing.md,
-    paddingBottom: spacing.xl * 4,
-  },
-  productCard: {
-    borderRadius: 20,
-    padding: spacing.md,
-    borderWidth: 1,
-  },
-  cardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  productIconBubble: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+  segmentTab: {
+    flex: 1,
+    minHeight: SPACING.touchMin,
+    paddingVertical: SPACING.sm,
+    paddingHorizontal: SPACING.md,
+    borderRadius: innerRadius(RADII.lg, SEGMENT_TRACK_PADDING),
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: spacing.md,
   },
-  productIcon: {
-    fontSize: 26,
-  },
-  titleArea: {
-    flex: 1,
-  },
-  productName: {
+  segmentTabLabel: {
+    textAlign: 'center',
+    fontSize: 15,
+    lineHeight: 20,
     fontWeight: '700',
   },
-  turnText: {
-    marginTop: 2,
+  controlsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: SPACING.sm,
+    marginBottom: SPACING.md,
   },
-  boughtButton: {
-    borderRadius: 18,
-    marginLeft: spacing.sm,
+  inStockControlsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: SPACING.sm,
+    marginBottom: SPACING.md,
   },
-  boughtButtonLabel: {
-    fontWeight: '800',
-    fontSize: 12,
+  stockHintText: {
+    flex: 1,
+    minWidth: 160,
   },
-  cardFooter: {
-    marginTop: spacing.sm,
-    paddingTop: spacing.xs,
-    borderTopWidth: StyleSheet.hairlineWidth,
+  inStockControlButtons: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: SPACING.sm,
   },
-  lastPurchaseText: {
-    fontSize: 12,
+  filterPill: {
+    minHeight: 44,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.sm,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACING.xs,
   },
-  fab: {
-    position: 'absolute',
-    right: spacing.lg,
-    bottom: 80,
-    borderRadius: 28,
+  columnWrapper: {
+    gap: SPACING.md,
   },
-  centered: {
-    marginTop: spacing.xl,
+  listContent: {
+    paddingTop: SPACING.xs,
+  },
+  gridItem: {
+    flex: 1,
+  },
+  gridItemMulti: {
+    maxWidth: '50%',
+  },
+  productCard: {
+    borderRadius: RADII.lg,
+    padding: SPACING.md,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: SPACING.md,
+  },
+  inStockCardLayout: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    gap: SPACING.md,
+  },
+  inStockTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.xs,
+  },
+  checkboxHitTarget: {
+    width: SPACING.touchMin,
+    height: SPACING.touchMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: -SPACING.xs,
+  },
+  cardBodyPressable: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.md,
+    minHeight: SPACING.touchMin,
+    minWidth: 170,
+  },
+  iconBubble: {
+    width: SPACING.touchMin,
+    height: SPACING.touchMin,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  iconEmoji: {
+    fontSize: 24,
+  },
+  cardInfo: {
+    flex: 1,
+    minWidth: 0,
+    gap: SPACING.xs,
+  },
+  inStockTitleRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  flexShrinkText: {
+    flexShrink: 1,
+  },
+  turnPill: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: SPACING.sm,
+    paddingVertical: 3,
+    borderRadius: RADII.sm,
+  },
+  statusBadge: {
+    paddingHorizontal: SPACING.sm,
+    paddingVertical: 2,
+    borderRadius: RADII.sm,
+  },
+  boughtCta: {
+    minHeight: SPACING.touchMin,
+    minWidth: 96,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.sm,
+    borderRadius: RADII.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACING.xs,
+    flexShrink: 0,
+  },
+  stockActionButton: {
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.sm,
+    borderRadius: RADII.md,
+    borderWidth: 1.5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACING.sm,
+  },
+  ctaLabelText: {
+    fontSize: 14,
+    lineHeight: 18,
+    fontWeight: '700',
   },
   emptyCard: {
     alignItems: 'center',
-    padding: spacing.xl,
-    marginTop: spacing.xl,
-    borderRadius: 20,
+    padding: SPACING.xxl,
+    marginTop: SPACING.lg,
+    borderRadius: RADII.lg,
     borderWidth: 1,
+    gap: SPACING.sm,
   },
-  emptyIcon: {
-    fontSize: 48,
-    marginBottom: spacing.xs,
+  emptyIconCircle: {
+    width: 64,
+    height: 64,
+    borderRadius: RADII.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACING.xs,
   },
   emptyTitle: {
-    fontWeight: '700',
-    marginBottom: spacing.xs,
+    textAlign: 'center',
   },
   emptySubtitle: {
     textAlign: 'center',
-    paddingHorizontal: spacing.md,
-    lineHeight: 20,
+    maxWidth: 420,
   },
-  snackbar: {
-    backgroundColor: '#1E293B',
+  emptyPrimaryBtn: {
+    marginTop: SPACING.md,
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.xl,
+    paddingVertical: SPACING.md,
+    borderRadius: RADII.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACING.sm,
+  },
+  emptySecondaryBtn: {
+    marginTop: SPACING.md,
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.xl,
+    paddingVertical: SPACING.md,
+    borderRadius: RADII.md,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  contextualBarWrapper: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 90,
+  },
+  contextualBar: {
+    width: '100%',
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.md,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: SPACING.md,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.16,
+    shadowRadius: 14,
+    elevation: 8,
+  },
+  contextualCount: {
+    flexShrink: 0,
+  },
+  contextualActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  contextualBtn: {
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.sm,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fab: {
+    position: 'absolute',
+    borderRadius: RADII.lg,
+    zIndex: 80,
+  },
+  snackbarWrapper: {
+    zIndex: 99999,
+  },
+  snackbarSurface: {
+    borderRadius: RADII.md,
+  },
+  snackbarText: {
+    fontSize: 14,
+    lineHeight: 20,
   },
 });
 

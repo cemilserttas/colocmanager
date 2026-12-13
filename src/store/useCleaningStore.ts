@@ -1,23 +1,52 @@
 import { create } from 'zustand';
 import { CleaningTask, CleaningRecord, CleaningFrequency } from '../types';
-import { cleaningService, calculateNextDueDate, parseUserDate } from '../services/cleaningService';
+import {
+  cleaningService,
+  calculateNextDueDate,
+  parseUserDate,
+  CleaningUndoSnapshot,
+} from '../services/cleaningService';
+import { getNextTurnIndex } from '../utils/rotation';
+import { sanitizeClientError } from '../utils/errorSanitizer';
+import { useLanguageStore } from './useLanguageStore';
+
+export type { CleaningUndoSnapshot };
+
+function getLang(): 'fr' | 'en' {
+  return useLanguageStore.getState().language === 'en' ? 'en' : 'fr';
+}
+
+function matchesTask(t: CleaningTask, id: string): boolean {
+  return t.id === id || t.taskId === id;
+}
+
+function setPendingFlag(
+  pendingIds: Record<string, boolean>,
+  ids: string[],
+  active: boolean
+): Record<string, boolean> {
+  const next = { ...pendingIds };
+  for (const id of ids) {
+    if (active) {
+      next[id] = true;
+    } else {
+      delete next[id];
+    }
+  }
+  return next;
+}
 
 /**
  * State and action interface for cleaning store.
+ * UX-10: Unit mutations NEVER toggle global isLoading; they use optimistic updates + pendingIds.
  */
 export interface CleaningState {
   tasks: CleaningTask[];
   isLoading: boolean;
+  pendingIds: Record<string, boolean>;
   error: string | null;
 
-  /**
-   * Loads all active cleaning tasks for the specified group.
-   */
   loadTasks: (groupId: string) => Promise<void>;
-
-  /**
-   * Adds a new cleaning chore with a schedule and rotation list.
-   */
   addTask: (
     groupId: string,
     name: string,
@@ -25,76 +54,65 @@ export interface CleaningState {
     frequency: CleaningFrequency,
     rotationOrder: string[],
     firstDueDate: Date | string
+  ) => Promise<CleaningTask>;
+  updateTask: (
+    taskId: string,
+    updates: {
+      name?: string;
+      area?: string;
+      frequency?: CleaningFrequency;
+      nextDueDate?: Date | string;
+      rotationOrder?: string[];
+    }
   ) => Promise<void>;
-
-  /**
-   * Updates an existing cleaning chore's due date.
-   */
   updateTaskDueDate: (
     taskId: string,
     nextDueDate: Date | string
   ) => Promise<void>;
-
-  /**
-   * Soft-deletes a cleaning task.
-   */
   removeTask: (taskId: string) => Promise<void>;
-
-  /**
-   * Updates recurrence frequency for an existing task.
-   */
+  deleteTask: (taskId: string) => Promise<void>;
   updateTaskFrequency: (
     taskId: string,
     frequency: CleaningFrequency
   ) => Promise<void>;
-
-  /**
-   * Updates the member rotation sequence for a task.
-   */
   updateRotationOrder: (taskId: string, newOrder: string[]) => Promise<void>;
 
   /**
-   * Records chore completion, advances the turn index, and calculates the next due date.
+   * Optimistically completes a cleaning chore (< 50ms), advances rotation, schedules next due date,
+   * and returns a CleaningUndoSnapshot for 5-second Guaranteed Undo.
    */
   markCleaningComplete: (
     taskId: string,
     cleanerUid: string,
     notes?: string
-  ) => Promise<void>;
+  ) => Promise<CleaningUndoSnapshot>;
+
+  /** Alias for markCleaningComplete */
+  completeTask: (
+    taskId: string,
+    cleanerUid: string,
+    notes?: string
+  ) => Promise<CleaningUndoSnapshot>;
 
   /**
-   * Fetches the completion log history for a cleaning task.
+   * Reverts a recently validated cleaning completion optimistically and in storage.
    */
+  undoCompletion: (taskId: string, snapshot: CleaningUndoSnapshot) => Promise<void>;
+
   getTaskHistory: (
     taskId: string,
     limit?: number
   ) => Promise<CleaningRecord[]>;
-
-  /**
-   * Subscribes to real-time updates of active tasks for a group.
-   *
-   * @returns Unsubscribe function
-   */
   subscribeToTasks: (groupId: string) => () => void;
-
-  /**
-   * Clears any active error state.
-   */
+  isPending: (taskId: string) => boolean;
   clearError: () => void;
-
-  /**
-   * Resets all store state back to initial values.
-   */
   reset: () => void;
 }
 
-/**
- * Zustand store for managing household cleaning chores, rotating assignees,
- * and completion history.
- */
-export const useCleaningStore = create<CleaningState>((set) => ({
+export const useCleaningStore = create<CleaningState>((set, get) => ({
   tasks: [],
   isLoading: false,
+  pendingIds: {},
   error: null,
 
   loadTasks: async (groupId: string) => {
@@ -102,11 +120,17 @@ export const useCleaningStore = create<CleaningState>((set) => ({
     try {
       const tasks = await cleaningService.getTasks(groupId);
       set({ tasks, isLoading: false, error: null });
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || 'Erreur lors du chargement des tâches ménagères.';
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to load cleaning chores.'
+          : 'Erreur lors du chargement des tâches ménagères.'
+      );
       set({ error: errorMessage, isLoading: false });
-      throw error;
+      throw new Error(errorMessage);
     }
   },
 
@@ -118,7 +142,11 @@ export const useCleaningStore = create<CleaningState>((set) => ({
     rotationOrder: string[],
     firstDueDate: Date | string
   ) => {
-    set({ isLoading: true, error: null });
+    const pendingKey = '__add_task__';
+    set((state) => ({
+      pendingIds: setPendingFlag(state.pendingIds, [pendingKey], true),
+      error: null,
+    }));
     try {
       const dateObj = parseUserDate(firstDueDate) || new Date();
       const newTask = await cleaningService.addTask(
@@ -130,94 +158,225 @@ export const useCleaningStore = create<CleaningState>((set) => ({
         dateObj
       );
       set((state) => ({
-        tasks: [...state.tasks, newTask],
-        isLoading: false,
+        tasks: state.tasks.some((t) => matchesTask(t, newTask.id))
+          ? state.tasks
+          : [...state.tasks, newTask],
+        pendingIds: setPendingFlag(state.pendingIds, [pendingKey], false),
         error: null,
       }));
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || "Erreur lors de l'ajout de la tâche ménagère.";
-      set({ error: errorMessage, isLoading: false });
-      throw error;
+      return newTask;
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to add cleaning chore.'
+          : "Erreur lors de l'ajout de la tâche ménagère."
+      );
+      set((state) => ({
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [pendingKey], false),
+      }));
+      throw new Error(errorMessage);
+    }
+  },
+
+  updateTask: async (taskId, updates) => {
+    const previousTasks = get().tasks;
+    const now = new Date().toISOString();
+    const parsedDue =
+      updates.nextDueDate !== undefined
+        ? (parseUserDate(updates.nextDueDate) || new Date()).toISOString()
+        : undefined;
+
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        matchesTask(t, taskId)
+          ? {
+              ...t,
+              ...(updates.name !== undefined ? { name: updates.name.trim() } : {}),
+              ...(updates.area !== undefined ? { area: updates.area.trim() } : {}),
+              ...(updates.frequency !== undefined ? { frequency: updates.frequency } : {}),
+              ...(parsedDue !== undefined ? { nextDueDate: parsedDue } : {}),
+              ...(updates.rotationOrder !== undefined
+                ? { rotationOrder: updates.rotationOrder, currentTurnIndex: 0 }
+                : {}),
+              updatedAt: now,
+            }
+          : t
+      ),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
+    try {
+      await cleaningService.updateTask(taskId, updates);
+      set((state) => ({
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to update cleaning chore.'
+          : 'Erreur lors de la mise à jour de la tâche ménagère.'
+      );
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
     }
   },
 
   updateTaskDueDate: async (taskId: string, nextDueDate: Date | string) => {
-    set({ isLoading: true, error: null });
+    const previousTasks = get().tasks;
+    const parsed = parseUserDate(nextDueDate) || new Date();
+    const now = new Date().toISOString();
+
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        matchesTask(t, taskId)
+          ? { ...t, nextDueDate: parsed.toISOString(), updatedAt: now }
+          : t
+      ),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
     try {
-      const parsed = parseUserDate(nextDueDate) || new Date();
       await cleaningService.updateTaskDueDate(taskId, parsed);
       set((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === taskId ? { ...t, nextDueDate: parsed.toISOString() } : t
-        ),
-        isLoading: false,
-        error: null,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
       }));
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || "Erreur lors de la mise à jour de la date d'échéance.";
-      set({ error: errorMessage, isLoading: false });
-      throw error;
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to update due date.'
+          : "Erreur lors de la mise à jour de la date d'échéance."
+      );
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
     }
   },
 
   removeTask: async (taskId: string) => {
-    set({ isLoading: true, error: null });
+    const previousTasks = get().tasks;
+
+    set((state) => ({
+      tasks: state.tasks.filter((t) => !matchesTask(t, taskId)),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
     try {
       await cleaningService.removeTask(taskId);
       set((state) => ({
-        tasks: state.tasks.filter((t) => t.id !== taskId),
-        isLoading: false,
-        error: null,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
       }));
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || 'Erreur lors de la suppression de la tâche ménagère.';
-      set({ error: errorMessage, isLoading: false });
-      throw error;
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to delete cleaning chore.'
+          : 'Erreur lors de la suppression de la tâche ménagère.'
+      );
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
     }
   },
 
-  updateTaskFrequency: async (
-    taskId: string,
-    frequency: CleaningFrequency
-  ) => {
-    set({ isLoading: true, error: null });
+  deleteTask: async (taskId: string) => {
+    return get().removeTask(taskId);
+  },
+
+  updateTaskFrequency: async (taskId: string, frequency: CleaningFrequency) => {
+    const previousTasks = get().tasks;
+    const now = new Date().toISOString();
+
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        matchesTask(t, taskId) ? { ...t, frequency, updatedAt: now } : t
+      ),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
     try {
       await cleaningService.updateTaskFrequency(taskId, frequency);
       set((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === taskId ? { ...t, frequency } : t
-        ),
-        isLoading: false,
-        error: null,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
       }));
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || 'Erreur lors de la mise à jour de la fréquence.';
-      set({ error: errorMessage, isLoading: false });
-      throw error;
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to update frequency.'
+          : 'Erreur lors de la mise à jour de la fréquence.'
+      );
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
     }
   },
 
   updateRotationOrder: async (taskId: string, newOrder: string[]) => {
-    set({ isLoading: true, error: null });
+    const previousTasks = get().tasks;
+    const now = new Date().toISOString();
+
+    // UX-24: Optimistically update rotationOrder AND reset currentTurnIndex to 0
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        matchesTask(t, taskId)
+          ? { ...t, rotationOrder: newOrder, currentTurnIndex: 0, updatedAt: now }
+          : t
+      ),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
     try {
       await cleaningService.updateRotationOrder(taskId, newOrder);
       set((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === taskId ? { ...t, rotationOrder: newOrder } : t
-        ),
-        isLoading: false,
-        error: null,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
       }));
-    } catch (error: any) {
-      const errorMessage =
-        error?.message ||
-        "Erreur lors de la mise à jour de l'ordre de rotation des tâches.";
-      set({ error: errorMessage, isLoading: false });
-      throw error;
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to update rotation order.'
+          : "Erreur lors de la mise à jour de l'ordre de rotation des tâches."
+      );
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
     }
   },
 
@@ -225,54 +384,149 @@ export const useCleaningStore = create<CleaningState>((set) => ({
     taskId: string,
     cleanerUid: string,
     notes?: string
-  ) => {
-    set({ isLoading: true, error: null });
-    try {
-      await cleaningService.markCleaningComplete(taskId, cleanerUid, notes);
-      set((state) => ({
-        tasks: state.tasks.map((t) => {
-          if (t.id !== taskId) return t;
-          const orderLength = t.rotationOrder?.length || 1;
-          const nextTurnIndex = (t.currentTurnIndex + 1) % orderLength;
-          const now = new Date();
-          const nextDueDate = calculateNextDueDate(t.frequency, t.nextDueDate || now);
+  ): Promise<CleaningUndoSnapshot> => {
+    const previousTasks = get().tasks;
+    const existing = previousTasks.find((t) => matchesTask(t, taskId));
+    const now = new Date();
+    const nowIso = now.toISOString();
 
-          return {
-            ...t,
-            currentTurnIndex: nextTurnIndex,
-            nextDueDate: nextDueDate.toISOString(),
-            lastCleanedAt: now.toISOString(),
-            lastCleanedBy: cleanerUid,
-          };
-        }),
-        isLoading: false,
-        error: null,
+    const optimisticSnapshot: CleaningUndoSnapshot = {
+      taskId,
+      previousTurnIndex: existing?.currentTurnIndex ?? 0,
+      previousNextDueDate: existing?.nextDueDate ?? nowIso,
+      previousLastCleanedAt: existing?.lastCleanedAt ?? null,
+      previousLastCleanedBy: existing?.lastCleanedBy ?? null,
+    };
+
+    // Optimistic update (< 50ms): advance turn & reschedule immediately, zero global spinner
+    set((state) => ({
+      tasks: state.tasks.map((t) => {
+        if (!matchesTask(t, taskId)) return t;
+        const orderLength = t.rotationOrder?.length || 0;
+        const nextTurnIndex = getNextTurnIndex(t.currentTurnIndex ?? 0, orderLength);
+        const nextDueDate = calculateNextDueDate(t.frequency, t.nextDueDate || now);
+
+        return {
+          ...t,
+          currentTurnIndex: nextTurnIndex,
+          nextDueDate: nextDueDate.toISOString(),
+          lastCleanedAt: nowIso,
+          lastCleanedBy: cleanerUid,
+          updatedAt: nowIso,
+        };
+      }),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
+    try {
+      const persistedSnapshot = await cleaningService.markCleaningComplete(
+        taskId,
+        cleanerUid,
+        notes
+      );
+      set((state) => ({
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
       }));
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || 'Erreur lors de la validation du ménage.';
-      set({ error: errorMessage, isLoading: false });
-      throw error;
+      return persistedSnapshot || optimisticSnapshot;
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to complete cleaning chore.'
+          : 'Erreur lors de la validation du ménage.'
+      );
+      // Roll back cleanly on failure
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
+    }
+  },
+
+  completeTask: async (
+    taskId: string,
+    cleanerUid: string,
+    notes?: string
+  ): Promise<CleaningUndoSnapshot> => {
+    return get().markCleaningComplete(taskId, cleanerUid, notes);
+  },
+
+  undoCompletion: async (taskId: string, snapshot: CleaningUndoSnapshot) => {
+    const previousTasks = get().tasks;
+    const now = new Date().toISOString();
+
+    set((state) => ({
+      tasks: state.tasks.map((t) =>
+        matchesTask(t, taskId)
+          ? {
+              ...t,
+              currentTurnIndex: snapshot.previousTurnIndex,
+              nextDueDate: snapshot.previousNextDueDate,
+              lastCleanedAt: snapshot.previousLastCleanedAt,
+              lastCleanedBy: snapshot.previousLastCleanedBy,
+              updatedAt: now,
+            }
+          : t
+      ),
+      pendingIds: setPendingFlag(state.pendingIds, [taskId], true),
+      error: null,
+    }));
+
+    try {
+      await cleaningService.revertCompletion(taskId, snapshot);
+      set((state) => ({
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to undo chore completion.'
+          : "Impossible d'annuler cette validation."
+      );
+      set((state) => ({
+        tasks: previousTasks,
+        error: errorMessage,
+        pendingIds: setPendingFlag(state.pendingIds, [taskId], false),
+      }));
+      throw new Error(errorMessage);
     }
   },
 
   getTaskHistory: async (taskId: string, limit?: number) => {
     try {
       return await cleaningService.getTaskHistory(taskId, limit);
-    } catch (error: any) {
-      const errorMessage =
-        error?.message || "Erreur lors du chargement de l'historique de ménage.";
+    } catch (error: unknown) {
+      const lang = getLang();
+      const errorMessage = sanitizeClientError(
+        error,
+        lang,
+        lang === 'en'
+          ? 'Unable to load cleaning history.'
+          : "Erreur lors du chargement de l'historique de ménage."
+      );
       set({ error: errorMessage });
-      throw error;
+      throw new Error(errorMessage);
     }
   },
 
   subscribeToTasks: (groupId: string) => {
-    set({ isLoading: true, error: null });
+    if (get().tasks.length === 0) {
+      set({ isLoading: true, error: null });
+    }
     return cleaningService.subscribeToTasks(groupId, (tasks) => {
       set({ tasks, isLoading: false, error: null });
     });
   },
+
+  isPending: (taskId: string) => Boolean(get().pendingIds[taskId]),
 
   clearError: () => {
     set({ error: null });
@@ -282,6 +536,7 @@ export const useCleaningStore = create<CleaningState>((set) => ({
     set({
       tasks: [],
       isLoading: false,
+      pendingIds: {},
       error: null,
     });
   },

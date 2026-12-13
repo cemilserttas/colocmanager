@@ -1,16 +1,22 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
+import { Platform } from 'react-native';
+import * as Notifications from 'expo-notifications';
 import { useAuthStore } from '../store/useAuthStore';
+import { useGroupStore } from '../store/useGroupStore';
 import { useNotificationPreferences } from '../store/useNotificationPreferences';
 import { useLanguageStore } from '../store/useLanguageStore';
 import {
   notificationService,
   isNotificationAllowedByPreferences,
+  isWithinQuietHours,
+  resolveNotificationUrl,
 } from '../services/notificationService';
 import {
   translateNotificationTitle,
   translateNotificationBody,
 } from '../utils/notificationTranslation';
 import { stripLeadingEmojis } from '../utils/stripEmojis';
+import { sanitizeClientError } from '../utils/errorSanitizer';
 import { AppNotification } from '../types';
 
 const globallySeenNotifIds = new Set<string>();
@@ -18,13 +24,16 @@ let globalInitialLoadDone = false;
 let globalActiveUid: string | null = null;
 
 /**
- * Custom React hook for managing push notification permissions, device registration,
- * foreground handlers, scheduling local reminders, and real-time notification alerts.
+ * Custom React hook for managing push notification permissions, silent token sync,
+ * contextual permission priming, foreground handlers, and real-time notification alerts.
  *
- * @returns Push registration method, scheduleNotification helper, notifications array, and helpers
+ * UX-07: Never triggers OS/browser permission prompts automatically on mount or login.
  */
 export function useNotifications() {
   const user = useAuthStore((state) => state.user);
+  const group = useGroupStore((state) => state.group);
+  const hasPromptedStartup = useNotificationPreferences((state) => state.hasPromptedStartup);
+  const notificationsEnabled = useNotificationPreferences((state) => state.notificationsEnabled);
 
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
@@ -33,13 +42,50 @@ export function useNotifications() {
 
   const isConfiguredRef = useRef<boolean>(false);
 
+  /**
+   * Silently checks existing OS/browser permission and syncs Web Push / Expo tokens
+   * ONLY when permission is already 'granted'. Never shows a browser/OS permission prompt.
+   */
+  const syncPushRegistrationIfGranted = useCallback(
+    async (targetUserId?: string): Promise<boolean> => {
+      try {
+        const uid = targetUserId || user?.uid;
+
+        if (Platform.OS === 'web') {
+          if (typeof window === 'undefined' || !('Notification' in window)) {
+            setHasPermission(false);
+            return false;
+          }
+
+          const granted = Notification.permission === 'granted';
+          setHasPermission(granted);
+
+          if (granted && uid) {
+            await notificationService.syncWebPushIfAlreadyGranted(uid);
+          }
+          return granted;
+        }
+
+        const { status } = await Notifications.getPermissionsAsync();
+        const granted = status === 'granted';
+        setHasPermission(granted);
+
+        if (granted && uid) {
+          await notificationService.syncPushTokenIfGranted(uid);
+        }
+        return granted;
+      } catch (err) {
+        console.warn('Silent push registration sync skipped:', err);
+        return false;
+      }
+    },
+    [user?.uid]
+  );
 
   /**
-   * Requests push notification permissions and saves the Expo push token
-   * to the user's Firestore document.
-   *
-   * @param targetUserId - Optional explicit user ID (falls back to currently logged in user)
-   * @returns Boolean indicating whether permission was granted and token registered
+   * User-initiated permission request (MUST only be called from an explicit onPress gesture,
+   * such as the Contextual Permission Priming sheet or Profile notifications toggle).
+   * Sets notificationsEnabled & hasPromptedStartup on grant and registers device push tokens.
    */
   const registerForNotifications = useCallback(
     async (targetUserId?: string): Promise<boolean> => {
@@ -49,10 +95,15 @@ export function useNotifications() {
         const granted = await notificationService.requestPermissions();
         setHasPermission(granted);
 
+        const prefStore = useNotificationPreferences.getState();
+        await prefStore.setHasPromptedStartup(true);
+
         if (!granted) {
           setIsLoading(false);
           return false;
         }
+
+        await prefStore.setNotificationsEnabled(true);
 
         const uid = targetUserId || user?.uid;
         if (uid) {
@@ -62,9 +113,15 @@ export function useNotifications() {
 
         setIsLoading(false);
         return true;
-      } catch (err: any) {
-        const errorMessage =
-          err?.message || "Erreur lors de l'enregistrement aux notifications.";
+      } catch (err: unknown) {
+        const lang = useLanguageStore.getState().language;
+        const errorMessage = sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to enable notifications right now.'
+            : "Impossible d'activer les notifications pour le moment."
+        );
         setError(errorMessage);
         setIsLoading(false);
         return false;
@@ -75,11 +132,6 @@ export function useNotifications() {
 
   /**
    * Schedules a local device notification to fire after a given number of seconds.
-   *
-   * @param title - Notification title text
-   * @param body - Notification message content
-   * @param seconds - Number of seconds to delay before delivery (default: 1)
-   * @returns Notification ID string
    */
   const scheduleNotification = useCallback(
     async (
@@ -93,11 +145,17 @@ export function useNotifications() {
           body,
           seconds
         );
-      } catch (err: any) {
-        const errorMessage =
-          err?.message || 'Erreur lors de la programmation de la notification.';
+      } catch (err: unknown) {
+        const lang = useLanguageStore.getState().language;
+        const errorMessage = sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to schedule notification.'
+            : 'Erreur lors de la programmation de la notification.'
+        );
         setError(errorMessage);
-        throw err;
+        throw new Error(errorMessage);
       }
     },
     []
@@ -110,11 +168,17 @@ export function useNotifications() {
     async (notificationId: string): Promise<void> => {
       try {
         await notificationService.cancelNotification(notificationId);
-      } catch (err: any) {
-        const errorMessage =
-          err?.message || "Erreur lors de l'annulation de la notification.";
+      } catch (err: unknown) {
+        const lang = useLanguageStore.getState().language;
+        const errorMessage = sanitizeClientError(
+          err,
+          lang,
+          lang === 'en'
+            ? 'Unable to cancel notification.'
+            : "Erreur lors de l'annulation de la notification."
+        );
         setError(errorMessage);
-        throw err;
+        throw new Error(errorMessage);
       }
     },
     []
@@ -167,14 +231,13 @@ export function useNotifications() {
     }
   }, []);
 
-  // Request permissions and register token when user is logged in
+  // Silently sync push token ONLY if permission is already granted (zero OS prompt on launch)
   useEffect(() => {
     if (user?.uid) {
-      registerForNotifications(user.uid).catch((err) => {
-        console.warn('Initial push notification registration skipped/failed:', err);
-      });
+      notificationService.recordUserActivity(user.uid).catch(() => {});
+      syncPushRegistrationIfGranted(user.uid).catch(() => {});
     }
-  }, [user?.uid, registerForNotifications]);
+  }, [user?.uid, syncPushRegistrationIfGranted]);
 
   // Subscribe to user notifications in Firestore / mockStorage
   useEffect(() => {
@@ -193,9 +256,6 @@ export function useNotifications() {
       useNotificationPreferences.getState().loadFromFirestore(user.uid).catch(() => {});
       useLanguageStore.getState().loadLanguageFromFirestore(user.uid).catch(() => {});
     }
-
-    // Auto-sync Web Push subscription for closed-app background delivery
-    notificationService.registerWebPushSubscription(user.uid).catch(() => {});
 
     const unsubscribe = notificationService.subscribeToNotifications(
       user.uid,
@@ -220,7 +280,10 @@ export function useNotifications() {
           if (!notif.isRead && !globallySeenNotifIds.has(resolvedNotifId)) {
             globallySeenNotifIds.add(resolvedNotifId);
 
-            if (isNotificationAllowedByPreferences(notif, prefs)) {
+            if (
+              isNotificationAllowedByPreferences(notif, prefs) &&
+              !isWithinQuietHours(prefs)
+            ) {
               const isEn = useLanguageStore.getState().language === 'en';
               const cleanTitle = stripLeadingEmojis(notif.title) || notif.title;
               const cleanBody = stripLeadingEmojis(notif.body) || notif.body;
@@ -228,7 +291,12 @@ export function useNotifications() {
               const body = translateNotificationBody(cleanBody, isEn);
 
               notificationService
-                .showSystemNotification(title, body, { notifId: resolvedNotifId })
+                .showSystemNotification(title, body, {
+                  notifId: resolvedNotifId,
+                  type: notif.type,
+                  ...(notif.referenceId ? { referenceId: notif.referenceId } : {}),
+                  url: resolveNotificationUrl(notif.type, notif.referenceId),
+                })
                 .catch((e) => console.warn('Push dispatch error:', e));
             }
           }
@@ -243,8 +311,29 @@ export function useNotifications() {
 
   const unreadCount = notifications.filter((n) => !n.isRead).length;
 
+  /**
+   * True when the Contextual Permission Priming modal/sheet can be presented:
+   * authenticated user belongs to a group, has not yet been prompted, has not enabled notifications,
+   * and Web Notification.permission is 'default' (or native permission not yet granted).
+   */
+  const shouldShowPrimingModal = useMemo(() => {
+    if (!user?.uid || !group || hasPromptedStartup || notificationsEnabled) {
+      return false;
+    }
+
+    if (Platform.OS === 'web') {
+      if (typeof window === 'undefined' || !('Notification' in window)) {
+        return false;
+      }
+      return Notification.permission === 'default';
+    }
+
+    return hasPermission !== true;
+  }, [user?.uid, group, hasPromptedStartup, notificationsEnabled, hasPermission]);
+
   return {
     registerForNotifications,
+    syncPushRegistrationIfGranted,
     scheduleNotification,
     cancelNotification,
     markAsRead,
@@ -253,6 +342,8 @@ export function useNotifications() {
     notifications,
     unreadCount,
     hasPermission,
+    hasPromptedStartup,
+    shouldShowPrimingModal,
     isLoading,
     error,
   };

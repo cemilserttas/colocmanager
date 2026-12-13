@@ -176,7 +176,7 @@ const bodyCases = [
   },
   {
     fr: 'Le ménage "Cuisine" (Cuisine) a été validé. C\'est maintenant à votre tour d\'ici le 15 janv. !',
-    en: 'Cleaning "Cuisine" (Cuisine) was verified. It is now your turn by 15 janv. !',
+    en: 'Cleaning "Cuisine" (Cuisine) was verified. It is now your turn by 15 Jan!',
   },
   {
     fr: 'Le ménage "Cuisine" (Cuisine) a été validé. C\'est maintenant à votre tour !',
@@ -557,4 +557,257 @@ assert.strictEqual(
 );
 console.log('✓ OK: Real isNotificationAllowedByPreferences passed all global, shopping, cleaning, admin, group, and FR/EN reminder assertions.');
 
-console.log('\nALL NOTIFICATION, ROTATION, PREFERENCES & PRODUCT RULE TESTS PASSED WITH 100% SUCCESS!');
+console.log('\n=== TEST 11: REAL src/utils/dateFormat.ts (EUROPEAN LOCALES & 23:59 DUE-DAY BOUNDARY) ===');
+const {
+  formatShortDate,
+  formatLongDate,
+  formatDateTime,
+  formatRelativeTime,
+  toLocalIsoDate,
+  parseDateSafely,
+  isTaskOverdue,
+  isTaskDueToday,
+  getDueStatus,
+} = loadTsModule('src/utils/dateFormat.ts');
+
+assert.strictEqual(toLocalIsoDate('2026-12-15'), '2026-12-15');
+assert.strictEqual(parseDateSafely('2026-02-31'), null, 'Invalid calendar date must return null');
+
+const shortFr = formatShortDate('2026-12-15', 'fr');
+const shortEn = formatShortDate('2026-12-15', 'en');
+const longEn = formatLongDate('2026-12-15', 'en');
+const dtEn = formatDateTime(new Date(2026, 11, 15, 14, 30, 0), 'en');
+assert(shortFr.includes('15') && /d[ée]c/i.test(shortFr), `Expected fr-FR short date, got "${shortFr}"`);
+assert.strictEqual(shortEn, '15 Dec', `Expected en-GB European short date "15 Dec", got "${shortEn}"`);
+assert.strictEqual(longEn, '15 December 2026', `Expected en-GB long date, got "${longEn}"`);
+assert(dtEn.includes('15 Dec 2026') && dtEn.includes('14:30'), `Expected 24h en-GB datetime, got "${dtEn}"`);
+
+// Verify UX-24 fix: task due today is NOT overdue at 12:01 or 23:59:59, and IS overdue at 00:00:01 the next day
+const realDateNow = Date.now;
+try {
+  // 12:01 local on 2026-12-15
+  Date.now = () => new Date(2026, 11, 15, 12, 1, 0, 0).getTime();
+  assert.strictEqual(
+    isTaskOverdue('2026-12-15'),
+    false,
+    'Task due on 2026-12-15 MUST NOT be overdue at 12:01 on the same day'
+  );
+
+  // 23:59:59.999 local on 2026-12-15
+  Date.now = () => new Date(2026, 11, 15, 23, 59, 59, 999).getTime();
+  assert.strictEqual(
+    isTaskOverdue('2026-12-15'),
+    false,
+    'Task due on 2026-12-15 MUST NOT be overdue at 23:59:59.999'
+  );
+
+  // 00:00:01 local on 2026-12-16 (past end-of-day)
+  Date.now = () => new Date(2026, 11, 16, 0, 0, 1, 0).getTime();
+  assert.strictEqual(
+    isTaskOverdue('2026-12-15'),
+    true,
+    'Task due on 2026-12-15 MUST be overdue after 23:59:59.999'
+  );
+
+  // Relative time checks anchored on deterministic now
+  const anchorMs = new Date(2026, 11, 15, 15, 0, 0, 0).getTime();
+  Date.now = () => anchorMs;
+  assert.strictEqual(formatRelativeTime(new Date(anchorMs - 10_000), 'fr'), "À l'instant");
+  assert.strictEqual(formatRelativeTime(new Date(anchorMs - 10_000), 'en'), 'Just now');
+  assert.strictEqual(formatRelativeTime(new Date(anchorMs - 5 * 60_000), 'fr'), 'Il y a 5 min');
+  assert.strictEqual(formatRelativeTime(new Date(anchorMs - 5 * 60_000), 'en'), '5 min ago');
+  assert.strictEqual(formatRelativeTime(new Date(anchorMs - 2 * 3_600_000), 'en'), '2 h ago');
+} finally {
+  Date.now = realDateNow;
+}
+
+// Verify isTaskDueToday & getDueStatus against real local calendar day
+const todayDate = new Date();
+const todayIso = toLocalIsoDate(todayDate);
+const yesterdayDate = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate() - 1, 12, 0, 0);
+const tomorrowDate = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate() + 1, 12, 0, 0);
+
+assert.strictEqual(isTaskDueToday(todayIso), true, 'Today ISO date must match isTaskDueToday');
+assert.strictEqual(isTaskDueToday(toLocalIsoDate(yesterdayDate)), false);
+assert.strictEqual(isTaskDueToday(toLocalIsoDate(tomorrowDate)), false);
+assert.strictEqual(getDueStatus(todayIso), 'today');
+assert.strictEqual(getDueStatus(toLocalIsoDate(yesterdayDate)), 'overdue');
+assert.strictEqual(getDueStatus(toLocalIsoDate(tomorrowDate)), 'upcoming');
+assert.strictEqual(getDueStatus(null), 'none');
+console.log('✓ OK: Real dateFormat.ts enforces European fr-FR/en-GB locales, 23:59:59 due-day boundary, and relative times.');
+
+console.log('\n=== TEST 12: REAL src/utils/errorSanitizer.ts (ZERO "FIREBASE" LEAKAGE) ===');
+const { sanitizeClientError, isTechnicalErrorMessage } = loadTsModule('src/utils/errorSanitizer.ts');
+
+const hostileErrors = [
+  new Error('Firebase: Error (auth/invalid-credential).'),
+  { code: 'auth/requires-recent-login', message: 'Firebase Auth requires recent login' },
+  { code: 'firestore/permission-denied', message: 'FirebaseError: Missing or insufficient permissions.' },
+  new Error('FirebaseError: Quota exceeded on identitytoolkit.googleapis.com'),
+  new Error('TypeError: Cannot read properties of undefined\n    at Object.run (/app/src/index.ts:10:4)'),
+  'Firebase: Failed to get document because the client is offline.',
+];
+
+for (const err of hostileErrors) {
+  const outFr = sanitizeClientError(err, 'fr');
+  const outEn = sanitizeClientError(err, 'en');
+  assert(outFr.length > 0 && outEn.length > 0, 'Sanitized output must be non-empty');
+  assert(!/firebase|firestore|googleapis|typeerror/i.test(outFr), `FR leak detected: "${outFr}"`);
+  assert(!/firebase|firestore|googleapis|typeerror/i.test(outEn), `EN leak detected: "${outEn}"`);
+}
+
+// Even a polluted fallback must never leak vendor names
+const safeFallback = sanitizeClientError(
+  new Error('Firebase internal crash'),
+  'en',
+  'Firebase fallback error'
+);
+assert(!/firebase/i.test(safeFallback), `Polluted fallback leaked vendor name: "${safeFallback}"`);
+
+// Known codes map accurately in both languages
+assert.strictEqual(
+  sanitizeClientError({ code: 'auth/invalid-credential' }, 'en'),
+  'Incorrect email address or password.'
+);
+assert.strictEqual(
+  sanitizeClientError({ code: 'auth/requires-recent-login' }, 'fr'),
+  'Pour votre sécurité, veuillez vous reconnecter avant de poursuivre.'
+);
+// Clean domain messages pass through intact
+assert.strictEqual(
+  sanitizeClientError('Code invalide ou expiré.', 'fr'),
+  'Code invalide ou expiré.'
+);
+assert.strictEqual(isTechnicalErrorMessage('Firebase: Error (auth/weak-password).'), true);
+assert.strictEqual(isTechnicalErrorMessage('Veuillez saisir votre adresse e-mail.'), false);
+console.log('✓ OK: Real errorSanitizer.ts strips all vendor/technical leaks and localizes FR/EN cleanly.');
+
+console.log('\n=== TEST 13: REAL 2026 CONCISE NOTIFICATION TEMPLATES & ISO DATE FORMATTING ===');
+const { formatNotificationDateToken } = loadTsModule('src/utils/notificationTranslation.ts');
+
+assert.strictEqual(formatNotificationDateToken('2026-12-15', true), '15 Dec');
+assert(
+  formatNotificationDateToken('2026-12-15', false).includes('15') &&
+    /d[ée]c/i.test(formatNotificationDateToken('2026-12-15', false)),
+  'formatNotificationDateToken FR must format ISO dates in fr-FR'
+);
+assert.strictEqual(formatNotificationDateToken('15 janv.', true), '15 Jan');
+
+assert.strictEqual(translateNotificationTitle('Rappel quotidien', true), 'Daily reminder');
+assert.strictEqual(translateNotificationTitle('Rappel de colocation', true), 'Flatshare reminder');
+assert.strictEqual(translateNotificationTitle('Rachat nécessaire', true), 'Restock needed');
+
+const conciseBodyCases = [
+  {
+    fr: 'Alice signale "Papier toilette" épuisé. C\'est votre tour !',
+    en: 'Alice marked "Papier toilette" out of stock. Your turn!',
+  },
+  {
+    fr: 'Alice signale 3 articles à racheter. C\'est votre tour !',
+    en: 'Alice reported 3 items to restock. Your turn!',
+  },
+  {
+    fr: 'À vous : "Cuisine" avant le 2026-12-15.',
+    expectedFr: 'À vous : "Cuisine" avant le 15 déc.',
+    en: 'Your turn: "Cuisine" by 15 Dec.',
+  },
+  {
+    fr: 'À vous : "Salon" (Pièces communes).',
+    en: 'Your turn: "Salon" (Pièces communes).',
+  },
+  {
+    fr: 'Votre tour d\'acheter "Savon" aujourd\'hui.',
+    en: 'Your turn to buy "Savon" today.',
+  },
+  {
+    fr: 'Vous avez 2 achats à faire aujourd\'hui.',
+    en: 'You have 2 items to buy today.',
+  },
+  {
+    fr: 'Tâche en retard : "Salle de bain".',
+    en: 'Overdue chore: "Salle de bain".',
+  },
+  {
+    fr: 'Ménage prévu : "Salon" le 2026-05-12.',
+    expectedFr: 'Ménage prévu : "Salon" le 12 mai.',
+    en: 'Upcoming chore: "Salon" on 12 May.',
+  },
+  {
+    fr: 'Vous avez 3 tâches de ménage à faire.',
+    en: 'You have 3 cleaning chores to do.',
+  },
+  {
+    fr: 'Aujourd\'hui : 2 achats et 1 ménage à faire.',
+    en: 'Today: 2 items to buy and 1 chore.',
+  },
+  {
+    fr: 'Bob vous rappelle d\'acheter "Éponges".',
+    en: 'Bob reminds you to buy "Éponges".',
+  },
+  {
+    fr: 'Bob vous rappelle la tâche "Cuisine".',
+    en: 'Bob reminds you about chore "Cuisine".',
+  },
+  {
+    fr: 'Clara a rejoint "Coloc Lyon".',
+    en: 'Clara joined "Coloc Lyon".',
+  },
+  {
+    fr: 'La tâche "Cuisine" (Cuisine) a été planifiée. Vous êtes le premier assigné (échéance : 2026-01-15) !',
+    expectedFr: 'La tâche "Cuisine" (Cuisine) a été planifiée. Vous êtes le premier assigné (échéance : 15 janv.) !',
+    en: 'Chore "Cuisine" (Cuisine) was scheduled. You are first assigned (due: 15 Jan)!',
+  },
+];
+
+for (const tc of conciseBodyCases) {
+  const actualEn = translateNotificationBody(tc.fr, true);
+  assert.strictEqual(actualEn, tc.en, `EN concise mismatch for "${tc.fr}" -> got "${actualEn}"`);
+  const actualFr = translateNotificationBody(tc.fr, false);
+  assert.strictEqual(
+    actualFr,
+    tc.expectedFr || tc.fr,
+    `FR normalization mismatch for "${tc.fr}" -> got "${actualFr}"`
+  );
+  assert(!actualFr.includes('..'), `FR output must not contain double period: "${actualFr}"`);
+  assert(!actualEn.includes('..'), `EN output must not contain double period: "${actualEn}"`);
+}
+console.log(`✓ OK: All ${conciseBodyCases.length} concise 2026 notification templates & ISO date normalizations passed.`);
+
+console.log('\n=== TEST 14: REAL src/i18n/translations.ts 100% FR/EN PARITY & PRODUCT HYGIENE ===');
+const { translations } = loadTsModule('src/i18n/translations.ts');
+const frKeys = Object.keys(translations.fr);
+const enKeys = Object.keys(translations.en);
+const missingInEn = frKeys.filter((k) => !Object.prototype.hasOwnProperty.call(translations.en, k));
+const missingInFr = enKeys.filter((k) => !Object.prototype.hasOwnProperty.call(translations.fr, k));
+
+assert(frKeys.length >= 600, `Expected full 2026 translation dictionary, found only ${frKeys.length} keys`);
+assert.deepStrictEqual(missingInEn, [], `Keys missing in EN: ${missingInEn.join(', ')}`);
+assert.deepStrictEqual(missingInFr, [], `Keys missing in FR: ${missingInFr.join(', ')}`);
+
+for (const key of frKeys) {
+  const frVal = translations.fr[key];
+  const enVal = translations.en[key];
+  assert(typeof frVal === 'string' && frVal.trim().length > 0, `Empty FR translation for "${key}"`);
+  assert(typeof enVal === 'string' && enVal.trim().length > 0, `Empty EN translation for "${key}"`);
+  assert(!/firebase/i.test(frVal) && !/firebase/i.test(enVal), `Forbidden "Firebase" in translation "${key}"`);
+  assert(
+    !/essayer sans compte|mode d[ée]mo/i.test(frVal),
+    `Decision #4 violation in FR translation "${key}": "${frVal}"`
+  );
+  assert(
+    !/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(frVal) &&
+      !/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(enVal),
+    `Decorative emoji found in translation "${key}" (breaks duplicate-icon & screen-reader hygiene)`
+  );
+
+  const frPlaceholders = (frVal.match(/\{\{[^}]+\}\}/g) || []).sort();
+  const enPlaceholders = (enVal.match(/\{\{[^}]+\}\}/g) || []).sort();
+  assert.deepStrictEqual(
+    frPlaceholders,
+    enPlaceholders,
+    `Placeholder mismatch for "${key}": FR=${frPlaceholders.join(',')} vs EN=${enPlaceholders.join(',')}`
+  );
+}
+console.log(`✓ OK: translations.ts verified — ${frKeys.length}/${enKeys.length} exact FR/EN key & placeholder parity, 0 empty, 0 emojis, 0 forbidden strings.`);
+
+console.log('\nALL NOTIFICATION, ROTATION, DATE, SANITIZER, I18N & PRODUCT RULE TESTS PASSED WITH 100% SUCCESS!');

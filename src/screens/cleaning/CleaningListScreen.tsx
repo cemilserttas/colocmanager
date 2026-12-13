@@ -1,376 +1,836 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import {
   View,
   StyleSheet,
   FlatList,
   RefreshControl,
-  TouchableOpacity,
+  Pressable,
 } from 'react-native';
-import {
-  Text,
-  Button,
-  FAB,
-  Chip,
-  Snackbar,
-  ActivityIndicator,
-} from 'react-native-paper';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Text, Button, FAB, Snackbar } from 'react-native-paper';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useAuth } from '../../hooks/useAuth';
 import { useGroup } from '../../hooks/useGroup';
 import { useCleaning } from '../../hooks/useCleaning';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
+import { useCleaningStore, CleaningUndoSnapshot } from '../../store/useCleaningStore';
+import { useThemeStore } from '../../store/useThemeStore';
 import { useLanguageStore } from '../../store/useLanguageStore';
-import { soundService } from '../../services/soundService';
-import { colors, spacing, borderRadius } from '../../constants/theme';
-import { CleaningTask, GroupMember } from '../../types';
+import {
+  getThemeTokens,
+  TYPOGRAPHY,
+  RADII,
+  SPACING,
+  innerRadius,
+} from '../../theme/tokens';
+import {
+  useWindowSizeClass,
+  useBottomChromeInset,
+} from '../../hooks/useAdaptiveLayout';
+import { AppHeader } from '../../components/common/AppHeader';
+import { NotificationBell } from '../../components/common/NotificationBell';
+import { PwaGuidanceBanner } from '../../components/common/PwaGuidanceBanner';
+import { CardListSkeleton } from '../../components/common/CardListSkeleton';
+import { feedbackService } from '../../services/feedbackService';
+import {
+  getDueStatus,
+  formatShortDate,
+  parseDateSafely,
+  DueStatus,
+} from '../../utils/dateFormat';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
 import { getCurrentAssignee } from '../../utils/rotation';
+import { CleaningTask, GroupMember } from '../../types';
+import { CleaningListScreenProps } from '../../navigation/types';
+
+type FilterTab = 'mine' | 'all';
+type MciIconName = React.ComponentProps<typeof MaterialCommunityIcons>['name'];
+
+const DUE_PRIORITY: Record<DueStatus, number> = {
+  overdue: 0,
+  today: 1,
+  upcoming: 2,
+  none: 3,
+};
+
+/**
+ * Maps French or English area names to a crisp MaterialCommunityIcons icon.
+ */
+const getAreaIconName = (area?: string): MciIconName => {
+  const lower = (area || '').toLowerCase();
+  if (lower.includes('cuisine') || lower.includes('kitchen')) return 'stove';
+  if (
+    lower.includes('bain') ||
+    lower.includes('douche') ||
+    lower.includes('bath') ||
+    lower.includes('shower')
+  ) {
+    return 'shower';
+  }
+  if (
+    lower.includes('salon') ||
+    lower.includes('séjour') ||
+    lower.includes('sejour') ||
+    lower.includes('living')
+  ) {
+    return 'sofa-outline';
+  }
+  if (lower.includes('wc') || lower.includes('toilet')) return 'toilet';
+  if (
+    lower.includes('couloir') ||
+    lower.includes('entrée') ||
+    lower.includes('entree') ||
+    lower.includes('hall')
+  ) {
+    return 'door-open';
+  }
+  if (
+    lower.includes('poubelle') ||
+    lower.includes('bin') ||
+    lower.includes('trash') ||
+    lower.includes('garbage')
+  ) {
+    return 'trash-can-outline';
+  }
+  return 'broom';
+};
 
 /**
  * Resolves a user ID to a member display name.
  */
-const getMemberName = (uid: string, members: GroupMember[]): string => {
+const getMemberName = (
+  uid: string,
+  members: GroupMember[],
+  fallbackLabel: string
+): string => {
   const member = members.find((m) => m.userId === uid || m.id === uid);
-  return member?.displayName || member?.email || 'Membre';
+  return member?.displayName || member?.email || fallbackLabel;
 };
 
-/**
- * Formats ISO date string to localized readable format.
- */
-const formatDate = (dateValue?: string | Date | null, isEnglish: boolean = false): string => {
-  if (!dateValue) return isEnglish ? 'Not set' : 'Non définie';
-  try {
-    const date = dateValue instanceof Date ? dateValue : new Date(dateValue);
-    return date.toLocaleDateString(isEnglish ? 'en-US' : 'fr-FR', {
-      day: 'numeric',
-      month: 'short',
-    });
-  } catch {
-    return String(dateValue);
-  }
-};
-
-/**
- * Determines whether a task due date has passed.
- */
-const isOverdue = (dateValue?: string | Date | null): boolean => {
-  if (!dateValue) return false;
-  try {
-    const due = dateValue instanceof Date ? dateValue : new Date(dateValue);
-    return due.getTime() < Date.now();
-  } catch {
-    return false;
-  }
-};
-
-const FREQUENCY_LABELS: Record<string, string> = {
-  daily: 'Quotidien',
-  weekly: 'Hebdo',
-  biweekly: 'Bi-hebdo',
-  monthly: 'Mensuel',
-};
-
-interface CleaningListScreenProps {
-  navigation: {
-    navigate: (screen: string, params?: any) => void;
-  };
+interface UndoPayload {
+  taskId: string;
+  snapshot: CleaningUndoSnapshot;
 }
 
 /**
- * Cleaning list screen displaying scheduled recurring chores,
- * assignment rotation order, and completion action triggers.
+ * Cleaning list screen displaying recurring chores with filter pills,
+ * automatic urgency sorting, responsive 2-column grid on larger displays,
+ * and optimistic completion with 5-second Guaranteed Undo.
  */
-export const CleaningListScreen: React.FC<CleaningListScreenProps> = ({ navigation }) => {
+export const CleaningListScreen: React.FC<CleaningListScreenProps> = ({
+  navigation,
+}) => {
   const insets = useSafeAreaInsets();
-  const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
+  const isDark = useThemeStore((s) => s.isDark);
+  const tokens = getThemeTokens(isDark);
   const { t, language } = useLanguageStore();
-  const isEn = language === 'en';
+
+  const { isCompact, horizontalPadding, contentMaxWidth } = useWindowSizeClass();
+  const numColumns = isCompact ? 1 : 2;
 
   const { user } = useAuth();
   const { group, members } = useGroup();
-  const {
-    tasks = [],
-    loading,
-    error: cleaningError,
-    markAsDone,
-    fetchTasks,
-  } = useCleaning();
+  const { tasks = [], loading, error: cleaningError, fetchTasks } = useCleaning();
 
+  const completeTask = useCleaningStore((s) => s.completeTask);
+  const undoCompletion = useCleaningStore((s) => s.undoCompletion);
+  const pendingIds = useCleaningStore((s) => s.pendingIds);
+  const clearError = useCleaningStore((s) => s.clearError);
+
+  const [activeFilter, setActiveFilter] = useState<FilterTab>('all');
   const [refreshing, setRefreshing] = useState(false);
-  const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [undoState, setUndoState] = useState<UndoPayload | null>(null);
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
+  const [snackbarIsError, setSnackbarIsError] = useState(false);
   const [snackbarVisible, setSnackbarVisible] = useState(false);
 
   const isAdmin =
     Boolean(user?.uid) &&
     (group?.adminUid === user?.uid ||
-      members.some((m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'));
+      members.some(
+        (m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'
+      ));
+
+  const showFloatingFab = isAdmin && tasks.length > 0;
+  const bottomChrome = useBottomChromeInset({ hasFab: showFloatingFab });
+
+  const myTasksCount = useMemo(() => {
+    if (!user?.uid) return 0;
+    return tasks.filter((task) => {
+      const assignee = getCurrentAssignee(
+        task.rotationOrder || [],
+        task.currentTurnIndex ?? 0
+      );
+      return assignee === user.uid;
+    }).length;
+  }, [tasks, user?.uid]);
 
   /**
-   * Refreshes the chores list.
+   * Filters by active tab and sorts automatically by urgency:
+   * overdue -> due today -> upcoming -> none, prioritizing user's own turns and earliest date.
    */
+  const sortedTasks = useMemo(() => {
+    const locale = language === 'en' ? 'en-GB' : 'fr-FR';
+    const filtered =
+      activeFilter === 'mine' && user?.uid
+        ? tasks.filter(
+            (task) =>
+              getCurrentAssignee(
+                task.rotationOrder || [],
+                task.currentTurnIndex ?? 0
+              ) === user.uid
+          )
+        : tasks;
+
+    return [...filtered].sort((a, b) => {
+      const statusA = getDueStatus(a.nextDueDate);
+      const statusB = getDueStatus(b.nextDueDate);
+      if (DUE_PRIORITY[statusA] !== DUE_PRIORITY[statusB]) {
+        return DUE_PRIORITY[statusA] - DUE_PRIORITY[statusB];
+      }
+
+      const myTurnA =
+        Boolean(user?.uid) &&
+        getCurrentAssignee(a.rotationOrder || [], a.currentTurnIndex ?? 0) ===
+          user?.uid;
+      const myTurnB =
+        Boolean(user?.uid) &&
+        getCurrentAssignee(b.rotationOrder || [], b.currentTurnIndex ?? 0) ===
+          user?.uid;
+      if (myTurnA !== myTurnB) {
+        return myTurnA ? -1 : 1;
+      }
+
+      const timeA = parseDateSafely(a.nextDueDate)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      const timeB = parseDateSafely(b.nextDueDate)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+      if (timeA !== timeB) {
+        return timeA - timeB;
+      }
+
+      return a.name.localeCompare(b.name, locale);
+    });
+  }, [tasks, activeFilter, user?.uid, language]);
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
       if (fetchTasks) {
         await fetchTasks();
       }
+    } catch (err: unknown) {
+      feedbackService.error();
+      setUndoState(null);
+      setSnackbarIsError(true);
+      setSnackbarMessage(sanitizeClientError(err, language, t('cleaningError')));
+      setSnackbarVisible(true);
     } finally {
       setRefreshing(false);
     }
-  }, [fetchTasks]);
+  }, [fetchTasks, language, t]);
 
-  /**
-   * Dispatches mark-as-completed for a given cleaning task with sound.
-   */
-  const handleMarkCleaned = async (taskId: string, taskName: string) => {
-    soundService.playPopSound();
-    setActionLoadingId(taskId);
+  const handleSelectFilter = useCallback((nextFilter: FilterTab) => {
+    setActiveFilter((prev) => {
+      if (prev !== nextFilter) {
+        feedbackService.selection();
+      }
+      return nextFilter;
+    });
+  }, []);
+
+  const handleMarkCleaned = useCallback(
+    async (task: CleaningTask) => {
+      if (!user?.uid) return;
+      try {
+        const snapshot = await completeTask(task.id, user.uid);
+        feedbackService.success();
+        setUndoState({ taskId: task.id, snapshot });
+        setSnackbarIsError(false);
+        setSnackbarMessage(t('cleaningSuccess', { name: task.name }));
+        setSnackbarVisible(true);
+      } catch (err: unknown) {
+        feedbackService.error();
+        setUndoState(null);
+        setSnackbarIsError(true);
+        setSnackbarMessage(sanitizeClientError(err, language, t('cleaningError')));
+        setSnackbarVisible(true);
+      }
+    },
+    [completeTask, user?.uid, language, t]
+  );
+
+  const handleUndo = useCallback(async () => {
+    if (!undoState) return;
+    const { taskId, snapshot } = undoState;
+    setUndoState(null);
+    setSnackbarVisible(false);
+
     try {
-      await markAsDone(taskId);
-      soundService.playTaskCompleteSound();
-      setSnackbarMessage(
-        t('cleaningSuccess', { name: taskName }) ||
-          `✓ Nettoyage validé : "${taskName}" ! Le tour passe au colocataire suivant.`
-      );
+      await undoCompletion(taskId, snapshot);
+      feedbackService.selection();
+      setSnackbarIsError(false);
+      setSnackbarMessage(t('cleaningUndone'));
       setSnackbarVisible(true);
     } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : t('cleaningError') || 'Erreur lors de la validation du ménage.';
-      setSnackbarMessage(message);
+      feedbackService.error();
+      setSnackbarIsError(true);
+      setSnackbarMessage(sanitizeClientError(err, language, t('cleaningError')));
       setSnackbarVisible(true);
-    } finally {
-      setActionLoadingId(null);
     }
-  };
+  }, [undoState, undoCompletion, language, t]);
 
-  /**
-   * Renders an individual cleaning task card.
-   */
-  /**
-   * Renders an individual cleaning task card.
-   */
+  const handleDismissSnackbar = useCallback(() => {
+    setSnackbarVisible(false);
+    setSnackbarMessage(null);
+    setUndoState(null);
+    if (cleaningError) {
+      clearError();
+    }
+  }, [cleaningError, clearError]);
+
   const renderCleaningItem = ({ item }: { item: CleaningTask }) => {
     const rotationList = item.rotationOrder || [];
-    const currentCleanerUid = getCurrentAssignee(rotationList, item.currentTurnIndex ?? 0) || null;
+    const currentCleanerUid =
+      getCurrentAssignee(rotationList, item.currentTurnIndex ?? 0) || null;
+    const isMyTurn = Boolean(user?.uid) && currentCleanerUid === user?.uid;
 
-    const isMyTurn = currentCleanerUid === user?.uid;
     const currentCleanerName = currentCleanerUid
       ? isMyTurn
-        ? (t('yourTurn') || 'À toi !')
-        : getMemberName(currentCleanerUid, members)
-      : (t('nobody') || 'Personne');
+        ? t('yourTurn')
+        : getMemberName(currentCleanerUid, members, t('unknownMember'))
+      : t('nobody');
 
-    const overdue = isOverdue(item.nextDueDate);
-    const isActionRunning = actionLoadingId === item.id;
+    const dueStatus = getDueStatus(item.nextDueDate);
+    const formattedDate =
+      formatShortDate(item.nextDueDate, language) || t('undefinedDate');
+    const areaDisplay = item.area || t('commonAreas');
+    const isActionPending = Boolean(pendingIds[item.id]);
+
+    const statusBadgeConfig =
+      dueStatus === 'overdue'
+        ? {
+            bg: tokens.errorSoft,
+            fg: tokens.error,
+            label: t('overdueBadge'),
+          }
+        : dueStatus === 'today'
+          ? {
+              bg: tokens.warningSoft,
+              fg: tokens.warning,
+              label: t('dueTodayBadge'),
+            }
+          : {
+              bg: tokens.bg,
+              fg: tokens.textSecondary,
+              label: t('upcomingBadge'),
+            };
+
+    const iconBg =
+      dueStatus === 'overdue'
+        ? tokens.errorSoft
+        : dueStatus === 'today'
+          ? tokens.warningSoft
+          : tokens.primarySoft;
+
+    const iconColor =
+      dueStatus === 'overdue'
+        ? tokens.error
+        : dueStatus === 'today'
+          ? tokens.warning
+          : tokens.primary;
+
+    const cardBorderColor =
+      dueStatus === 'overdue'
+        ? tokens.error
+        : isMyTurn
+          ? tokens.primary
+          : tokens.cardBorder;
 
     return (
-      <TouchableOpacity
-        activeOpacity={0.7}
-        onPress={() => {
-          soundService.playPopSound();
-          navigation.navigate('CleaningDetail', { taskId: item.id });
-        }}
+      <View
+        style={[
+          styles.cardCell,
+          numColumns > 1 && styles.cardCellGrid,
+        ]}
       >
         <View
           style={[
             styles.taskCard,
             {
-              backgroundColor: overdue
-                ? isDark ? 'rgba(239, 68, 68, 0.16)' : 'rgba(239, 68, 68, 0.08)'
-                : isMyTurn
-                ? isDark ? 'rgba(2, 132, 199, 0.16)' : 'rgba(2, 132, 199, 0.08)'
-                : tokens.card,
-              borderColor: overdue ? '#EF4444' : isMyTurn ? '#0284C7' : tokens.border,
+              backgroundColor: tokens.surfaceCard,
+              borderColor: cardBorderColor,
             },
           ]}
         >
-          {/* Card Header */}
-          <View style={styles.cardHeader}>
-            <View style={[styles.taskIconBubble, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.04)' }]}>
-              <Text style={styles.areaIcon}>🧹</Text>
-            </View>
-            <View style={styles.titleInfo}>
-              <View style={styles.nameBadgeRow}>
-                <Text variant="titleMedium" style={[styles.taskName, { color: tokens.text }]}>
-                  {item.name}
-                </Text>
-                <Chip
-                  compact
-                  style={[styles.frequencyChip, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)' }]}
-                  textStyle={{ fontSize: 11, fontWeight: '700', color: tokens.textSecondary }}
-                >
-                  {t(item.frequency) || FREQUENCY_LABELS[item.frequency] || item.frequency}
-                </Chip>
+          {/* Sibling 1: Tappable details area (NO nested interactive controls inside) */}
+          <Pressable
+            onPress={() => navigation.navigate('CleaningDetail', { taskId: item.id })}
+            accessibilityRole="button"
+            accessibilityLabel={`${item.name}, ${areaDisplay}, ${formattedDate}, ${statusBadgeConfig.label}`}
+            accessibilityHint={t('openDetails')}
+            style={({ pressed }) => [
+              styles.cardBodyPressable,
+              pressed && styles.pressedFeedback,
+            ]}
+          >
+            <View style={styles.cardHeaderRow}>
+              <View
+                style={[
+                  styles.iconBubble,
+                  {
+                    backgroundColor: iconBg,
+                    borderRadius: innerRadius(RADII.md, SPACING.xs),
+                  },
+                ]}
+                importantForAccessibility="no-hide-descendants"
+              >
+                <MaterialCommunityIcons
+                  name={getAreaIconName(item.area)}
+                  size={22}
+                  color={iconColor}
+                />
               </View>
-              <Text variant="bodySmall" style={[styles.areaText, { color: tokens.textSecondary }]}>
-                {t('areaLabel') || 'Zone'} : {item.area || t('commonAreas') || 'Parties communes'}
+
+              <View style={styles.titleColumn}>
+                <View style={styles.titleTopRow}>
+                  <Text
+                    style={[
+                      TYPOGRAPHY.subtitle,
+                      styles.taskName,
+                      { color: tokens.text },
+                    ]}
+                    numberOfLines={2}
+                  >
+                    {item.name}
+                  </Text>
+
+                  <View
+                    style={[
+                      styles.statusBadge,
+                      { backgroundColor: statusBadgeConfig.bg },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        TYPOGRAPHY.caption,
+                        { color: statusBadgeConfig.fg },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {statusBadgeConfig.label}
+                    </Text>
+                  </View>
+                </View>
+
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    styles.metaSubtitle,
+                    { color: tokens.textSecondary },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {areaDisplay} · {formattedDate}
+                </Text>
+              </View>
+            </View>
+          </Pressable>
+
+          {/* Sibling 2: Assignee + single dominant CTA button (never nested!) */}
+          <View
+            style={[
+              styles.cardFooterRow,
+              { borderTopColor: tokens.borderSubtle },
+            ]}
+          >
+            <View style={styles.assigneeBlock}>
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  { color: tokens.textSecondary },
+                ]}
+                numberOfLines={1}
+              >
+                {t('responsible')}
+              </Text>
+              <Text
+                style={[
+                  TYPOGRAPHY.body,
+                  styles.assigneeValue,
+                  {
+                    color: isMyTurn ? tokens.primary : tokens.text,
+                    fontWeight: isMyTurn ? '600' : '400',
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {currentCleanerName}
               </Text>
             </View>
+
+            <Pressable
+              onPress={() => handleMarkCleaned(item)}
+              disabled={isActionPending}
+              accessibilityRole="button"
+              accessibilityLabel={
+                isMyTurn
+                  ? `${t('done')} — ${item.name}`
+                  : `${t('cleanForRoommate')} — ${item.name}`
+              }
+              accessibilityState={{
+                disabled: isActionPending,
+                busy: isActionPending,
+              }}
+              style={({ pressed }) => [
+                styles.doneButton,
+                {
+                  backgroundColor: isMyTurn
+                    ? tokens.primary
+                    : tokens.primarySoft,
+                  opacity: isActionPending ? 0.65 : pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="check"
+                size={18}
+                color={isMyTurn ? tokens.onPrimary : tokens.primary}
+                importantForAccessibility="no"
+              />
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  styles.doneButtonText,
+                  { color: isMyTurn ? tokens.onPrimary : tokens.primary },
+                ]}
+                numberOfLines={1}
+              >
+                {t('done')}
+              </Text>
+            </Pressable>
           </View>
-
-          {/* Turn and Due Date Status */}
-          <View style={[styles.statusRow, { borderTopColor: tokens.border }]}>
-            <View style={styles.assigneeContainer}>
-              <Text variant="bodySmall" style={[styles.assigneeLabel, { color: tokens.textSecondary }]}>
-                {t('responsible') || 'Responsable :'}
-              </Text>
-              <Text
-                variant="bodyMedium"
-                style={[
-                  styles.assigneeName,
-                  { color: isMyTurn ? '#0284C7' : tokens.text },
-                ]}
-              >
-                {currentCleanerName} {isMyTurn ? '👈' : ''}
-              </Text>
-            </View>
-
-            <View style={styles.dateContainer}>
-              <Text
-                variant="bodySmall"
-                style={[
-                  styles.dueDateText,
-                  { color: overdue ? '#EF4444' : tokens.textSecondary },
-                ]}
-              >
-                {overdue ? (t('overdue') || '⚠️ En retard !') : (t('dueDate') || '📅 Échéance :')}
-              </Text>
-              <Text
-                variant="bodySmall"
-                style={[
-                  styles.dueDateText,
-                  { color: overdue ? '#EF4444' : tokens.text, fontWeight: '700' },
-                ]}
-              >
-                {formatDate(item.nextDueDate, isEn)}
-              </Text>
-            </View>
-          </View>
-
-          {/* Action Row */}
-          {isMyTurn && (
-            <View style={styles.actionRow}>
-              <Button
-                mode="contained"
-                buttonColor={overdue ? '#EF4444' : '#0284C7'}
-                loading={isActionRunning}
-                disabled={isActionRunning}
-                onPress={() => handleMarkCleaned(item.id, item.name)}
-                style={styles.doneButton}
-                labelStyle={styles.doneButtonLabel}
-              >
-                {t('done') || 'FAIT ✓'}
-              </Button>
-            </View>
-          )}
         </View>
-      </TouchableOpacity>
+      </View>
     );
   };
 
-  return (
-    <View style={[styles.container, { backgroundColor: tokens.bg }]}>
-      <View style={styles.contentWrapper}>
-        {/* Admin Action Bar */}
-        {isAdmin && (
-          <View style={[styles.adminBar, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.adminBarTitle, { color: '#0284C7' }]}>{t('adminCleaningTitle')}</Text>
-              <Text style={[styles.adminBarSub, { color: tokens.textSecondary }]}>
-                {t('adminCleaningSub')}
-              </Text>
-            </View>
-          </View>
-        )}
+  const renderHeaderContent = () => (
+    <View style={styles.listHeaderContainer}>
+      <PwaGuidanceBanner compact />
 
-        {/* Cleaning Tasks FlatList */}
+      {tasks.length > 0 && (
+        <View
+          accessibilityRole="tablist"
+          style={styles.filterPillsRow}
+        >
+          <Pressable
+            onPress={() => handleSelectFilter('mine')}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: activeFilter === 'mine' }}
+            accessibilityLabel={`${t('filterMyTasks')} (${myTasksCount})`}
+            style={({ pressed }) => [
+              styles.filterPill,
+              {
+                backgroundColor:
+                  activeFilter === 'mine'
+                    ? tokens.pillActiveBg
+                    : tokens.surfaceCard,
+                borderColor:
+                  activeFilter === 'mine'
+                    ? tokens.primary
+                    : tokens.borderSubtle,
+                opacity: pressed ? 0.85 : 1,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                TYPOGRAPHY.caption,
+                styles.filterPillLabel,
+                {
+                  color:
+                    activeFilter === 'mine'
+                      ? tokens.pillActiveText
+                      : tokens.textSecondary,
+                },
+              ]}
+            >
+              {t('filterMyTasks')} ({myTasksCount})
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => handleSelectFilter('all')}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: activeFilter === 'all' }}
+            accessibilityLabel={`${t('filterAllTasks')} (${tasks.length})`}
+            style={({ pressed }) => [
+              styles.filterPill,
+              {
+                backgroundColor:
+                  activeFilter === 'all'
+                    ? tokens.pillActiveBg
+                    : tokens.surfaceCard,
+                borderColor:
+                  activeFilter === 'all'
+                    ? tokens.primary
+                    : tokens.borderSubtle,
+                opacity: pressed ? 0.85 : 1,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                TYPOGRAPHY.caption,
+                styles.filterPillLabel,
+                {
+                  color:
+                    activeFilter === 'all'
+                      ? tokens.pillActiveText
+                      : tokens.textSecondary,
+                },
+              ]}
+            >
+              {t('filterAllTasks')} ({tasks.length})
+            </Text>
+          </Pressable>
+        </View>
+      )}
+    </View>
+  );
+
+  const renderEmptyComponent = () => {
+    if (loading && !refreshing && tasks.length === 0) {
+      return <CardListSkeleton count={4} variant="card" />;
+    }
+
+    if (tasks.length > 0 && activeFilter === 'mine') {
+      return (
+        <View
+          style={[
+            styles.emptyCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: tokens.cardBorder,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.emptyIconBubble,
+              { backgroundColor: tokens.successSoft },
+            ]}
+            importantForAccessibility="no-hide-descendants"
+          >
+            <MaterialCommunityIcons
+              name="check-circle-outline"
+              size={34}
+              color={tokens.success}
+            />
+          </View>
+          <Text
+            style={[
+              TYPOGRAPHY.title,
+              styles.emptyTitle,
+              { color: tokens.text },
+            ]}
+          >
+            {t('emptyAllDoneTitle')}
+          </Text>
+          <Text
+            style={[
+              TYPOGRAPHY.body,
+              styles.emptySubtitle,
+              { color: tokens.textSecondary },
+            ]}
+          >
+            {t('emptyAllDoneSub')}
+          </Text>
+          <Button
+            mode="outlined"
+            textColor={tokens.primary}
+            style={[styles.emptyCta, { borderColor: tokens.primary }]}
+            contentStyle={styles.emptyCtaContent}
+            onPress={() => handleSelectFilter('all')}
+          >
+            {t('filterAllTasks')} ({tasks.length})
+          </Button>
+        </View>
+      );
+    }
+
+    return (
+      <View
+        style={[
+          styles.emptyCard,
+          {
+            backgroundColor: tokens.surfaceCard,
+            borderColor: tokens.cardBorder,
+          },
+        ]}
+      >
+        <View
+          style={[
+            styles.emptyIconBubble,
+            { backgroundColor: tokens.primarySoft },
+          ]}
+          importantForAccessibility="no-hide-descendants"
+        >
+          <MaterialCommunityIcons
+            name="broom"
+            size={34}
+            color={tokens.primary}
+          />
+        </View>
+        <Text
+          style={[
+            TYPOGRAPHY.title,
+            styles.emptyTitle,
+            { color: tokens.text },
+          ]}
+        >
+          {t('noChores')}
+        </Text>
+        <Text
+          style={[
+            TYPOGRAPHY.body,
+            styles.emptySubtitle,
+            { color: tokens.textSecondary },
+          ]}
+        >
+          {isAdmin ? t('noChoresAdminSub') : t('noChoresMemberSub')}
+        </Text>
+        {isAdmin && (
+          <Button
+            mode="contained"
+            icon="plus"
+            buttonColor={tokens.primary}
+            textColor={tokens.onPrimary}
+            style={styles.emptyCta}
+            contentStyle={styles.emptyCtaContent}
+            onPress={() => navigation.navigate('AddCleaningTask')}
+          >
+            {t('addFirstChore')}
+          </Button>
+        )}
+      </View>
+    );
+  };
+
+  const resolvedSnackbarText =
+    snackbarMessage ||
+    (cleaningError
+      ? sanitizeClientError(cleaningError, language, t('cleaningError'))
+      : '');
+  const showErrorStyle = snackbarIsError || (Boolean(cleaningError) && !snackbarMessage);
+  const snackbarActionColor = showErrorStyle
+    ? tokens.onError
+    : isDark
+      ? tokens.primary
+      : '#8CC9FF';
+
+  return (
+    <SafeAreaView
+      edges={[]}
+      style={[styles.container, { backgroundColor: tokens.bg }]}
+    >
+      <AppHeader
+        title={t('cleaningTitle')}
+        rightSlot={<NotificationBell />}
+      />
+
+      <View
+        style={[
+          styles.contentWrapper,
+          {
+            maxWidth: contentMaxWidth,
+            paddingLeft: Math.max(insets.left, horizontalPadding),
+            paddingRight: Math.max(insets.right, horizontalPadding),
+          },
+        ]}
+      >
         <FlatList
-          data={tasks}
+          key={`cleaning-list-${numColumns}`}
+          data={sortedTasks}
+          numColumns={numColumns}
           keyExtractor={(item) => item.id}
           renderItem={renderCleaningItem}
-          contentContainerStyle={[styles.listContainer, { paddingBottom: 160 + insets.bottom }]}
-          ItemSeparatorComponent={() => <View style={{ height: spacing.sm }} />}
+          ListHeaderComponent={renderHeaderContent}
+          ListEmptyComponent={renderEmptyComponent}
+          columnWrapperStyle={numColumns > 1 ? styles.gridRow : undefined}
+          contentContainerStyle={[
+            styles.listContent,
+            { paddingBottom: bottomChrome.scrollContentPaddingBottom },
+          ]}
+          ItemSeparatorComponent={() => <View style={styles.itemSeparator} />}
           showsVerticalScrollIndicator={false}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
               onRefresh={handleRefresh}
-              tintColor="#0284C7"
-              colors={['#0284C7']}
+              tintColor={tokens.primary}
+              colors={[tokens.primary]}
             />
-          }
-          ListEmptyComponent={
-            loading && !refreshing ? (
-              <ActivityIndicator style={styles.centered} size="large" color="#0284C7" />
-            ) : (
-              <View style={[styles.emptyCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-                <Text style={styles.emptyIcon}>✨</Text>
-                <Text variant="titleMedium" style={[styles.emptyTitle, { color: tokens.text }]}>
-                  {t('noChores') || 'Aucune tâche de ménage'}
-                </Text>
-                <Text variant="bodySmall" style={[styles.emptySubtitle, { color: tokens.textSecondary }]}>
-                  {isAdmin
-                    ? (t('noChoresAdminSub') || "Appuyez sur '+ Ménage' pour définir le planning d'entretien.")
-                    : (t('noChoresMemberSub') || "Aucune tâche configurée. L'administrateur peut en créer.")}
-                </Text>
-                {isAdmin && (
-                  <Button
-                    mode="contained"
-                    buttonColor="#0284C7"
-                    style={{ marginTop: spacing.md, borderRadius: 20 }}
-                    onPress={() => {
-                      soundService.playPopSound();
-                      navigation.navigate('AddCleaningTask');
-                    }}
-                  >
-                    + {t('chore')}
-                  </Button>
-                )}
-              </View>
-            )
           }
         />
       </View>
 
-      {/* Floating Action Button for Admin */}
-      {isAdmin && (
+      {showFloatingFab && (
         <FAB
           icon="plus"
-          label={t('chore') || 'Ménage'}
-          style={[styles.fab, { backgroundColor: '#0284C7', bottom: 104 + insets.bottom }]}
-          color="#FFFFFF"
-          onPress={() => {
-            soundService.playPopSound();
-            navigation.navigate('AddCleaningTask');
-          }}
+          accessibilityLabel={t('addChoreTitle')}
+          style={[
+            styles.fab,
+            {
+              backgroundColor: tokens.primary,
+              bottom: bottomChrome.fabBottom,
+              right: Math.max(insets.right, horizontalPadding),
+            },
+          ]}
+          color={tokens.onPrimary}
+          onPress={() => navigation.navigate('AddCleaningTask')}
         />
       )}
 
-      {/* Snackbar feedback - floats cleanly above the bottom navigation bar */}
       <Snackbar
         visible={snackbarVisible || Boolean(cleaningError)}
-        onDismiss={() => {
-          setSnackbarVisible(false);
-          setSnackbarMessage(null);
+        onDismiss={handleDismissSnackbar}
+        duration={undoState ? 5000 : 3500}
+        action={
+          undoState
+            ? {
+                label: t('undoAction'),
+                textColor: snackbarActionColor,
+                onPress: handleUndo,
+              }
+            : undefined
+        }
+        wrapperStyle={{
+          bottom: bottomChrome.snackbarBottom,
+          zIndex: 99999,
         }}
-        duration={3500}
-        wrapperStyle={{ bottom: 88 + insets.bottom, zIndex: 99999 }}
-        style={{
-          backgroundColor: isDark ? 'rgba(30, 41, 59, 0.98)' : 'rgba(15, 23, 42, 0.96)',
-          borderRadius: 18,
-          shadowColor: '#000',
-          shadowOffset: { width: 0, height: 4 },
-          shadowOpacity: 0.3,
-          shadowRadius: 8,
-          elevation: 10,
-        }}
+        style={[
+          styles.snackbar,
+          {
+            backgroundColor: showErrorStyle
+              ? tokens.error
+              : tokens.snackbarBg,
+          },
+        ]}
       >
-        {snackbarMessage || cleaningError || ''}
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[
+            TYPOGRAPHY.body,
+            {
+              color: showErrorStyle
+                ? tokens.onError
+                : tokens.snackbarText,
+            },
+          ]}
+        >
+          {resolvedSnackbarText}
+        </Text>
       </Snackbar>
-    </View>
+    </SafeAreaView>
   );
 };
 
@@ -381,141 +841,163 @@ const styles = StyleSheet.create({
   contentWrapper: {
     flex: 1,
     width: '100%',
-    maxWidth: 600,
     alignSelf: 'center',
   },
-  adminBar: {
-    marginHorizontal: spacing.md,
-    marginTop: spacing.sm,
-    padding: spacing.md,
-    borderRadius: 20,
-    borderWidth: 1,
+  listHeaderContainer: {
+    marginBottom: SPACING.md,
+  },
+  filterPillsRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: SPACING.sm,
+    marginTop: SPACING.xs,
   },
-  adminBarTitle: {
-    fontWeight: '800',
-    fontSize: 13,
-  },
-  adminBarSub: {
-    fontSize: 12,
-    marginTop: 2,
-  },
-  addBtnTop: {
-    borderRadius: 16,
-  },
-  listContainer: {
-    padding: spacing.md,
-    paddingBottom: spacing.xl * 4,
-  },
-  taskCard: {
-    borderRadius: 20,
-    padding: spacing.md,
+  filterPill: {
+    minHeight: 44,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.sm,
+    borderRadius: RADII.pill,
     borderWidth: 1,
-  },
-  cardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: spacing.xs,
-  },
-  taskIconBubble: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: spacing.md,
   },
-  areaIcon: {
-    fontSize: 26,
-  },
-  titleInfo: {
-    flex: 1,
-  },
-  nameBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  taskName: {
-    fontWeight: '700',
-    flex: 1,
-    marginRight: spacing.xs,
-  },
-  frequencyChip: {
-    borderRadius: 12,
-  },
-  areaText: {
-    marginTop: 2,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: spacing.xs,
-    paddingTop: spacing.xs,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  assigneeContainer: {
-    flex: 1,
-  },
-  assigneeLabel: {
-    fontSize: 11,
-  },
-  assigneeName: {
-    fontWeight: '800',
-  },
-  dateContainer: {
-    alignItems: 'flex-end',
-  },
-  dueDateText: {
+  filterPillLabel: {
+    fontSize: 14,
+    lineHeight: 20,
     fontWeight: '600',
   },
-  actionRow: {
+  listContent: {
+    paddingTop: SPACING.xs,
+  },
+  gridRow: {
+    marginHorizontal: -SPACING.sm / 2,
+  },
+  cardCell: {
+    width: '100%',
+  },
+  cardCellGrid: {
+    width: '50%',
+    paddingHorizontal: SPACING.sm / 2,
+  },
+  itemSeparator: {
+    height: SPACING.md,
+  },
+  taskCard: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  cardBodyPressable: {
+    padding: SPACING.lg,
+  },
+  pressedFeedback: {
+    opacity: 0.85,
+  },
+  cardHeaderRow: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: SPACING.md,
+  },
+  iconBubble: {
+    width: 44,
+    height: 44,
     alignItems: 'center',
-    justifyContent: 'flex-end',
-    marginTop: spacing.sm,
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  titleColumn: {
+    flex: 1,
+    minWidth: 0,
+  },
+  titleTopRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: SPACING.sm,
+  },
+  taskName: {
+    flex: 1,
+    minWidth: 0,
+  },
+  statusBadge: {
+    paddingHorizontal: SPACING.sm,
+    paddingVertical: SPACING.xs,
+    borderRadius: RADII.pill,
+    flexShrink: 0,
+  },
+  metaSubtitle: {
+    marginTop: SPACING.xs,
+  },
+  cardFooterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: SPACING.sm,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.md,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  assigneeBlock: {
+    flex: 1,
+    minWidth: 110,
+  },
+  assigneeValue: {
+    marginTop: 2,
   },
   doneButton: {
-    borderRadius: 18,
+    minHeight: SPACING.touchMin,
+    minWidth: 96,
+    paddingHorizontal: SPACING.lg,
+    borderRadius: RADII.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: SPACING.xs,
   },
-  doneButtonLabel: {
-    fontWeight: '800',
-    fontSize: 12,
+  doneButtonText: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '700',
   },
   fab: {
     position: 'absolute',
-    right: spacing.lg,
-    bottom: 80,
-    borderRadius: 28,
-  },
-  centered: {
-    marginTop: spacing.xl,
+    borderRadius: RADII.md,
   },
   emptyCard: {
     alignItems: 'center',
-    padding: spacing.xl,
-    marginTop: spacing.xl,
-    borderRadius: 20,
+    paddingHorizontal: SPACING.xl,
+    paddingVertical: SPACING.xxl,
+    marginTop: SPACING.lg,
+    borderRadius: RADII.lg,
     borderWidth: 1,
   },
-  emptyIcon: {
-    fontSize: 48,
-    marginBottom: spacing.xs,
+  emptyIconBubble: {
+    width: 68,
+    height: 68,
+    borderRadius: RADII.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SPACING.md,
   },
   emptyTitle: {
-    fontWeight: '700',
-    marginBottom: spacing.xs,
+    textAlign: 'center',
+    marginBottom: SPACING.xs,
   },
   emptySubtitle: {
     textAlign: 'center',
-    paddingHorizontal: spacing.md,
-    lineHeight: 20,
+    maxWidth: 360,
+  },
+  emptyCta: {
+    marginTop: SPACING.lg,
+    borderRadius: RADII.pill,
+  },
+  emptyCtaContent: {
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.md,
   },
   snackbar: {
-    backgroundColor: '#1E293B',
+    borderRadius: RADII.md,
   },
 });
 

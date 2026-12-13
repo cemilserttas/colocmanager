@@ -1,30 +1,39 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import {
   View,
   StyleSheet,
   ScrollView,
+  FlatList,
   TouchableOpacity,
-  Platform,
 } from 'react-native';
 import {
   Text,
   TextInput,
   Button,
-  Dialog,
-  Portal,
   Snackbar,
-  ActivityIndicator,
-  Chip,
   Avatar,
+  HelperText,
 } from 'react-native-paper';
-import { User } from '../../types';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { Group, User } from '../../types';
 import { adminService } from '../../services/adminService';
 import { useAuth } from '../../hooks/useAuth';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
-import { soundService } from '../../services/soundService';
+import { useThemeStore } from '../../store/useThemeStore';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
+import { useLanguageStore } from '../../store/useLanguageStore';
+import {
+  useWindowSizeClass,
+  useBottomChromeInset,
+} from '../../hooks/useAdaptiveLayout';
+import { AccessibleDialog } from '../../components/common/AccessibleDialog';
+import { CardListSkeleton } from '../../components/common/CardListSkeleton';
+import { feedbackService } from '../../services/feedbackService';
+import { formatLongDate } from '../../utils/dateFormat';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
 
 interface AdminUsersViewProps {
   users: User[];
+  groups?: Group[];
   loading: boolean;
   onRefresh: () => void;
 }
@@ -33,32 +42,70 @@ type FilterType = 'all' | 'active' | 'suspended' | 'admins';
 
 export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
   users,
+  groups = [],
   loading,
   onRefresh,
 }) => {
   const { user: currentUser } = useAuth();
   const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
+  const tokens = getThemeTokens(isDark);
+  const { t, language } = useLanguageStore();
+  const { horizontalPadding, contentMaxWidth } = useWindowSizeClass();
+  const { snackbarBottom } = useBottomChromeInset({ includeTabBar: false });
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
 
   // Suspension Dialog state
   const [suspendModalUser, setSuspendModalUser] = useState<User | null>(null);
-  const [suspendReason, setSuspendReason] = useState('Non-respect des règles de vie commune');
+  const [suspendReason, setSuspendReason] = useState('');
   const [submittingAction, setSubmittingAction] = useState(false);
 
-  // Delete Confirmation Dialog state
+  // Promote / Demote Super-Admin Confirmation Dialog state (UX-14)
+  const [roleModalUser, setRoleModalUser] = useState<User | null>(null);
+
+  // Delete Confirmation Dialog state (with typed-name confirmation)
   const [deleteModalUser, setDeleteModalUser] = useState<User | null>(null);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [deleteConfirmError, setDeleteConfirmError] = useState<string | null>(null);
 
   // Feedback Snackbar
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
+
+  // Human group name lookup (replaces raw u.groupId)
+  const groupNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    groups.forEach((g) => {
+      if (g.id) map.set(g.id, g.name);
+      if (g.groupId) map.set(g.groupId, g.name);
+    });
+    return map;
+  }, [groups]);
+
+  const resolveGroupName = useCallback(
+    (groupId?: string | null): string => {
+      if (!groupId) return t('adminNone');
+      return groupNameById.get(groupId) || t('myColoc');
+    },
+    [groupNameById, t]
+  );
+
+  const counts = useMemo(() => {
+    let active = 0;
+    let suspended = 0;
+    let admins = 0;
+    users.forEach((u) => {
+      if (u.status === 'suspended') suspended += 1;
+      else active += 1;
+      if (adminService.isSuperAdmin(u)) admins += 1;
+    });
+    return { all: users.length, active, suspended, admins };
+  }, [users]);
 
   // Filtered list
   const filteredUsers = useMemo(() => {
     let list = users;
 
-    // Filter by type
     if (filter === 'active') {
       list = list.filter((u) => u.status !== 'suspended');
     } else if (filter === 'suspended') {
@@ -67,446 +114,777 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
       list = list.filter((u) => adminService.isSuperAdmin(u));
     }
 
-    // Search query
     const query = searchQuery.trim().toLowerCase();
     if (query) {
-      list = list.filter(
-        (u) =>
+      list = list.filter((u) => {
+        const groupName = u.groupId ? (groupNameById.get(u.groupId) || '').toLowerCase() : '';
+        return (
           u.displayName?.toLowerCase().includes(query) ||
           u.email?.toLowerCase().includes(query) ||
-          u.uid?.toLowerCase().includes(query) ||
-          u.groupId?.toLowerCase().includes(query)
-      );
+          groupName.includes(query)
+        );
+      });
     }
 
     return list;
-  }, [users, filter, searchQuery]);
+  }, [users, filter, searchQuery, groupNameById]);
 
-  // Handle Suspension
   const handleConfirmSuspend = async () => {
     if (!suspendModalUser) return;
-    soundService.playPopSound();
     setSubmittingAction(true);
     try {
       await adminService.setUserRestriction(
         suspendModalUser.uid,
         true,
-        suspendReason,
+        suspendReason.trim() || t('adminSuspendDefaultReason'),
         currentUser
       );
-      soundService.playSuccessSound();
-      setSnackbarMessage(`L'accès de ${suspendModalUser.displayName} a été restreint.`);
+      feedbackService.success();
+      setSnackbarMessage(
+        t('adminUserSuspendedSuccess', {
+          name: suspendModalUser.displayName || suspendModalUser.email,
+        })
+      );
       setSuspendModalUser(null);
       onRefresh();
-    } catch (err: any) {
-      setSnackbarMessage(err?.message || 'Erreur lors de la restriction du compte.');
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language));
     } finally {
       setSubmittingAction(false);
     }
   };
 
-  // Handle Reactivation
   const handleReactivateUser = async (targetUser: User) => {
-    soundService.playPopSound();
+    feedbackService.selection();
     try {
       await adminService.setUserRestriction(targetUser.uid, false, undefined, currentUser);
-      soundService.playSuccessSound();
-      setSnackbarMessage(`Le compte de ${targetUser.displayName} a été réactivé avec succès !`);
-      onRefresh();
-    } catch (err: any) {
-      setSnackbarMessage(err?.message || 'Erreur lors de la réactivation.');
-    }
-  };
-
-  // Handle SuperAdmin toggle
-  const handleToggleSuperAdmin = async (targetUser: User) => {
-    soundService.playPopSound();
-    const newStatus = !targetUser.isSuperAdmin;
-    try {
-      await adminService.toggleSuperAdmin(targetUser.uid, newStatus, currentUser);
-      soundService.playSuccessSound();
+      feedbackService.success();
       setSnackbarMessage(
-        newStatus
-          ? `${targetUser.displayName} est maintenant Super-Administrateur !`
-          : `Privilèges Super-Admin retirés pour ${targetUser.displayName}.`
+        t('adminUserReactivatedSuccess', {
+          name: targetUser.displayName || targetUser.email,
+        })
       );
       onRefresh();
-    } catch (err: any) {
-      setSnackbarMessage(err?.message || 'Erreur lors de la modification des privilèges.');
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language));
     }
   };
 
-  // Handle Delete User
-  const handleConfirmDelete = async () => {
-    if (!deleteModalUser) return;
-    soundService.playPopSound();
+  const handleConfirmToggleSuperAdmin = async () => {
+    if (!roleModalUser) return;
+    const isCurrentlySuperAdmin = adminService.isSuperAdmin(roleModalUser);
+    const nextStatus = !isCurrentlySuperAdmin;
+
     setSubmittingAction(true);
     try {
-      await adminService.deleteUserAccount(deleteModalUser.uid, currentUser);
-      soundService.playSuccessSound();
-      setSnackbarMessage(`Le compte de ${deleteModalUser.displayName} a été définitivement supprimé.`);
-      setDeleteModalUser(null);
+      await adminService.toggleSuperAdmin(roleModalUser.uid, nextStatus, currentUser);
+      feedbackService.success();
+      const targetName = roleModalUser.displayName || roleModalUser.email;
+      setSnackbarMessage(
+        nextStatus
+          ? t('adminPromotedSuccess', { name: targetName })
+          : t('adminDemotedSuccess', { name: targetName })
+      );
+      setRoleModalUser(null);
       onRefresh();
-    } catch (err: any) {
-      setSnackbarMessage(err?.message || 'Erreur lors de la suppression.');
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language));
     } finally {
       setSubmittingAction(false);
     }
   };
+
+  const deleteExpectedName = deleteModalUser
+    ? deleteModalUser.displayName?.trim() || deleteModalUser.email?.trim() || ''
+    : '';
+  const isDeleteNameValid =
+    deleteExpectedName.length > 0 &&
+    deleteConfirmInput.trim().toLowerCase() === deleteExpectedName.toLowerCase();
+
+  const handleConfirmDelete = async () => {
+    if (!deleteModalUser) return;
+    if (!isDeleteNameValid) {
+      setDeleteConfirmError(t('adminTypeNameMismatch'));
+      feedbackService.error();
+      return;
+    }
+
+    setSubmittingAction(true);
+    setDeleteConfirmError(null);
+    try {
+      await adminService.deleteUserAccount(deleteModalUser.uid, currentUser);
+      feedbackService.success();
+      setSnackbarMessage(
+        t('adminUserDeletedSuccess', {
+          name: deleteModalUser.displayName || deleteModalUser.email,
+        })
+      );
+      setDeleteModalUser(null);
+      setDeleteConfirmInput('');
+      onRefresh();
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language));
+    } finally {
+      setSubmittingAction(false);
+    }
+  };
+
+  const filterChips: {
+    key: FilterType;
+    label: string;
+    activeBg: string;
+    activeText: string;
+    icon?: keyof typeof MaterialCommunityIcons.glyphMap;
+  }[] = [
+    {
+      key: 'all',
+      label: `${t('adminFilterAll')} (${counts.all})`,
+      activeBg: tokens.primary,
+      activeText: tokens.onPrimary,
+    },
+    {
+      key: 'active',
+      label: `${t('adminFilterActive')} (${counts.active})`,
+      activeBg: tokens.success,
+      activeText: tokens.onSuccess,
+    },
+    {
+      key: 'suspended',
+      label: `${t('adminFilterSuspended')} (${counts.suspended})`,
+      activeBg: tokens.error,
+      activeText: tokens.onError,
+    },
+    {
+      // UX-02 fix: >= 10:1 contrast with adminGoldBg + adminGoldText
+      key: 'admins',
+      label: `${t('adminFilterAdmins')} (${counts.admins})`,
+      activeBg: tokens.adminGoldBg,
+      activeText: tokens.adminGoldText,
+      icon: 'crown-outline',
+    },
+  ];
+
+  const renderUserItem = useCallback(
+    ({ item: u }: { item: User }) => {
+      const isSuspended = u.status === 'suspended';
+      const isSuperAdmin = adminService.isSuperAdmin(u);
+      const isSelf = u.uid === currentUser?.uid;
+      const userName = u.displayName?.trim() || t('adminUnnamedUser');
+      const groupName = resolveGroupName(u.groupId);
+      const joinedDate = u.createdAt
+        ? formatLongDate(u.createdAt, language)
+        : t('adminNotAvailable');
+
+      return (
+        <View
+          style={[
+            styles.userCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: isSuspended
+                ? tokens.error
+                : isSuperAdmin
+                  ? tokens.adminGold
+                  : tokens.borderSubtle,
+            },
+          ]}
+        >
+          <View style={styles.userCardHeader}>
+            <Avatar.Text
+              size={48}
+              label={(u.displayName || u.email || 'U').charAt(0).toUpperCase()}
+              color={
+                isSuspended
+                  ? tokens.onError
+                  : isSuperAdmin
+                    ? tokens.adminGoldText
+                    : tokens.onPrimary
+              }
+              style={{
+                backgroundColor: isSuspended
+                  ? tokens.error
+                  : isSuperAdmin
+                    ? tokens.adminGoldBg
+                    : tokens.primary,
+              }}
+            />
+
+            <View style={styles.userInfo}>
+              <View style={styles.userNameRow}>
+                <Text
+                  style={[TYPOGRAPHY.subtitle, { color: tokens.text, flexShrink: 1 }]}
+                  numberOfLines={1}
+                >
+                  {userName}
+                </Text>
+                {isSelf && (
+                  <View
+                    style={[
+                      styles.selfPill,
+                      { backgroundColor: tokens.primarySoft },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        TYPOGRAPHY.caption,
+                        styles.pillText,
+                        { color: tokens.primary },
+                      ]}
+                    >
+                      {t('you')}
+                    </Text>
+                  </View>
+                )}
+              </View>
+
+              <Text
+                style={[TYPOGRAPHY.body, styles.emailText, { color: tokens.textSecondary }]}
+                numberOfLines={1}
+              >
+                {u.email}
+              </Text>
+
+              <Text
+                style={[TYPOGRAPHY.caption, styles.metaText, { color: tokens.textSecondary }]}
+              >
+                {t('adminUserGroupPrefix', { group: groupName })} ·{' '}
+                {t('adminJoinedOn', { date: joinedDate })}
+              </Text>
+            </View>
+          </View>
+
+          {/* High-contrast Status Badges */}
+          <View style={styles.badgeRow}>
+            {isSuspended ? (
+              <View
+                style={[styles.statusBadge, { backgroundColor: tokens.errorSoft }]}
+              >
+                <MaterialCommunityIcons
+                  name="account-cancel-outline"
+                  size={14}
+                  color={tokens.error}
+                  importantForAccessibility="no"
+                />
+                <Text
+                  style={[TYPOGRAPHY.caption, styles.pillText, { color: tokens.error }]}
+                >
+                  {t('adminStatusSuspended')}
+                </Text>
+              </View>
+            ) : (
+              <View
+                style={[styles.statusBadge, { backgroundColor: tokens.successSoft }]}
+              >
+                <MaterialCommunityIcons
+                  name="check-circle-outline"
+                  size={14}
+                  color={tokens.success}
+                  importantForAccessibility="no"
+                />
+                <Text
+                  style={[TYPOGRAPHY.caption, styles.pillText, { color: tokens.success }]}
+                >
+                  {t('adminStatusActive')}
+                </Text>
+              </View>
+            )}
+
+            {isSuperAdmin && (
+              <View
+                style={[styles.statusBadge, { backgroundColor: tokens.adminGoldBg }]}
+              >
+                <MaterialCommunityIcons
+                  name="crown-outline"
+                  size={14}
+                  color={tokens.adminGoldText}
+                  importantForAccessibility="no"
+                />
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    styles.pillText,
+                    { color: tokens.adminGoldText },
+                  ]}
+                >
+                  {t('adminStatusSuperAdmin')}
+                </Text>
+              </View>
+            )}
+          </View>
+
+          {/* Suspension reason banner */}
+          {isSuspended && u.suspendedReason ? (
+            <View
+              style={[
+                styles.reasonBox,
+                {
+                  backgroundColor: tokens.errorSoft,
+                  borderColor: tokens.error,
+                },
+              ]}
+            >
+              <Text style={[TYPOGRAPHY.caption, { color: tokens.error }]}>
+                {t('adminReasonPrefix', { reason: u.suspendedReason })}
+              </Text>
+            </View>
+          ) : null}
+
+          {/* Action Buttons Row (all >= 48dp touch height) */}
+          <View
+            style={[
+              styles.actionsRow,
+              { borderTopColor: tokens.borderSubtle },
+            ]}
+          >
+            {isSuspended ? (
+              <Button
+                mode="contained"
+                buttonColor={tokens.success}
+                textColor={tokens.onSuccess}
+                icon="check-circle-outline"
+                onPress={() => handleReactivateUser(u)}
+                style={styles.actionBtn}
+                contentStyle={styles.touchBtnContent}
+                labelStyle={styles.actionBtnLabel}
+                accessibilityLabel={`${t('adminReactivateBtn')} ${userName}`}
+              >
+                {t('adminReactivateBtn')}
+              </Button>
+            ) : (
+              <Button
+                mode="outlined"
+                textColor={tokens.error}
+                icon="account-cancel-outline"
+                disabled={isSelf}
+                onPress={() => {
+                  feedbackService.selection();
+                  setSuspendModalUser(u);
+                  setSuspendReason(t('adminSuspendDefaultReason'));
+                }}
+                style={[styles.actionBtn, { borderColor: tokens.error }]}
+                contentStyle={styles.touchBtnContent}
+                labelStyle={styles.actionBtnLabel}
+                accessibilityLabel={`${t('adminSuspendBtn')} ${userName}`}
+              >
+                {t('adminSuspendBtn')}
+              </Button>
+            )}
+
+            {/* Super-Admin toggle opens confirmation dialog (UX-14) */}
+            <Button
+              mode="outlined"
+              textColor={isSuperAdmin ? tokens.adminGold : tokens.text}
+              icon="crown-outline"
+              disabled={isSelf}
+              onPress={() => {
+                feedbackService.selection();
+                setRoleModalUser(u);
+              }}
+              style={[
+                styles.actionBtn,
+                {
+                  borderColor: isSuperAdmin ? tokens.adminGold : tokens.borderInput,
+                },
+              ]}
+              contentStyle={styles.touchBtnContent}
+              labelStyle={styles.actionBtnLabel}
+              accessibilityLabel={`${isSuperAdmin ? t('adminDemoteBtn') : t('adminPromoteBtn')} ${userName}`}
+            >
+              {isSuperAdmin ? t('adminDemoteBtn') : t('adminPromoteBtn')}
+            </Button>
+
+            <Button
+              mode="text"
+              textColor={tokens.error}
+              icon="delete-outline"
+              disabled={isSelf}
+              onPress={() => {
+                feedbackService.selection();
+                setDeleteConfirmInput('');
+                setDeleteConfirmError(null);
+                setDeleteModalUser(u);
+              }}
+              style={styles.actionBtn}
+              contentStyle={styles.touchBtnContent}
+              labelStyle={styles.actionBtnLabel}
+              accessibilityLabel={`${t('delete')} ${userName}`}
+            >
+              {t('delete')}
+            </Button>
+          </View>
+        </View>
+      );
+    },
+    [currentUser?.uid, language, resolveGroupName, t, tokens]
+  );
 
   return (
     <View style={styles.container}>
-      {/* Search Bar & Filters */}
-      <View style={styles.headerControls}>
+      {/* Search Bar & Filter Chips */}
+      <View
+        style={[
+          styles.headerControls,
+          {
+            paddingHorizontal: horizontalPadding,
+            maxWidth: contentMaxWidth,
+          },
+        ]}
+      >
         <TextInput
-          placeholder="Rechercher par nom, e-mail, ID..."
+          placeholder={t('adminSearchUsersPlaceholder')}
           value={searchQuery}
           onChangeText={setSearchQuery}
           mode="outlined"
           left={<TextInput.Icon icon="magnify" />}
-          right={searchQuery ? <TextInput.Icon icon="close" onPress={() => setSearchQuery('')} /> : undefined}
-          style={styles.searchInput}
+          right={
+            searchQuery ? (
+              <TextInput.Icon
+                icon="close"
+                onPress={() => setSearchQuery('')}
+                accessibilityLabel={t('close')}
+              />
+            ) : undefined
+          }
+          style={[styles.searchInput, { backgroundColor: tokens.inputBg }]}
           textColor={tokens.text}
-          outlineColor={tokens.borderSubtle}
+          outlineColor={tokens.borderInput}
           activeOutlineColor={tokens.primary}
+          accessibilityLabel={t('adminSearchUsersPlaceholder')}
         />
 
-        {/* Filter Chips */}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipRow}>
-          <Chip
-            selected={filter === 'all'}
-            onPress={() => {
-              soundService.playPopSound();
-              setFilter('all');
-            }}
-            style={[styles.chip, filter === 'all' && { backgroundColor: tokens.primary }]}
-            textStyle={{ color: filter === 'all' ? '#FFFFFF' : tokens.text, fontWeight: '700' }}
-          >
-            Tous ({users.length})
-          </Chip>
-          <Chip
-            selected={filter === 'active'}
-            onPress={() => {
-              soundService.playPopSound();
-              setFilter('active');
-            }}
-            style={[styles.chip, filter === 'active' && { backgroundColor: tokens.secondary }]}
-            textStyle={{ color: filter === 'active' ? '#FFFFFF' : tokens.text, fontWeight: '700' }}
-          >
-            Actifs ({users.filter((u) => u.status !== 'suspended').length})
-          </Chip>
-          <Chip
-            selected={filter === 'suspended'}
-            onPress={() => {
-              soundService.playPopSound();
-              setFilter('suspended');
-            }}
-            style={[styles.chip, filter === 'suspended' && { backgroundColor: tokens.error }]}
-            textStyle={{ color: filter === 'suspended' ? '#FFFFFF' : tokens.text, fontWeight: '700' }}
-          >
-            Restreints / Suspendus ({users.filter((u) => u.status === 'suspended').length})
-          </Chip>
-          <Chip
-            selected={filter === 'admins'}
-            onPress={() => {
-              soundService.playPopSound();
-              setFilter('admins');
-            }}
-            style={[styles.chip, filter === 'admins' && { backgroundColor: tokens.adminGold }]}
-            textStyle={{ color: filter === 'admins' ? '#FFFFFF' : tokens.text, fontWeight: '700' }}
-          >
-            👑 Super-Admins ({users.filter((u) => adminService.isSuperAdmin(u)).length})
-          </Chip>
-        </ScrollView>
-      </View>
-
-      {/* Users List */}
-      {loading && users.length === 0 ? (
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color={tokens.primary} />
-          <Text style={[styles.loadingText, { color: tokens.textSecondary }]}>
-            Chargement des utilisateurs...
-          </Text>
-        </View>
-      ) : filteredUsers.length === 0 ? (
-        <View style={styles.emptyContainer}>
-          <Text style={{ fontSize: 36, marginBottom: 8 }}>🔍</Text>
-          <Text variant="titleMedium" style={{ fontWeight: '800', color: tokens.text }}>
-            Aucun utilisateur trouvé
-          </Text>
-          <Text variant="bodySmall" style={{ color: tokens.textSecondary, marginTop: 4 }}>
-            Essayez de modifier votre recherche ou vos filtres.
-          </Text>
-        </View>
-      ) : (
-        <ScrollView contentContainerStyle={styles.listContent} showsVerticalScrollIndicator={false}>
-          {filteredUsers.map((u) => {
-            const isSuspended = u.status === 'suspended';
-            const isSuperAdmin = adminService.isSuperAdmin(u);
-            const isSelf = u.uid === currentUser?.uid;
-
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chipRow}
+        >
+          {filterChips.map((chip) => {
+            const selected = filter === chip.key;
             return (
-              <View
-                key={u.uid}
+              <TouchableOpacity
+                key={chip.key}
+                activeOpacity={0.8}
+                onPress={() => {
+                  feedbackService.selection();
+                  setFilter(chip.key);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={chip.label}
+                accessibilityState={{ selected }}
                 style={[
-                  styles.userCard,
+                  styles.filterChip,
                   {
-                    backgroundColor: tokens.card,
-                    borderColor: isSuspended ? tokens.error : isSuperAdmin ? tokens.adminGold : tokens.border,
+                    backgroundColor: selected ? chip.activeBg : tokens.surfaceCard,
+                    borderColor: selected ? chip.activeBg : tokens.borderSubtle,
                   },
                 ]}
               >
-                {/* Header row: Avatar + Name + Badges */}
-                <View style={styles.userCardHeader}>
-                  <Avatar.Text
-                    size={46}
-                    label={(u.displayName || u.email || 'U').charAt(0).toUpperCase()}
-                    style={{
-                      backgroundColor: isSuspended
-                        ? tokens.error
-                        : isSuperAdmin
-                        ? tokens.adminGold
-                        : tokens.primary,
-                    }}
+                {chip.icon ? (
+                  <MaterialCommunityIcons
+                    name={chip.icon}
+                    size={16}
+                    color={selected ? chip.activeText : tokens.textSecondary}
+                    importantForAccessibility="no"
                   />
-
-                  <View style={styles.userInfo}>
-                    <View style={styles.userNameRow}>
-                      <Text variant="titleMedium" style={[styles.userName, { color: tokens.text }]}>
-                        {u.displayName || 'Sans nom'}
-                      </Text>
-                      {isSelf && (
-                        <View style={styles.selfPill}>
-                          <Text style={styles.selfPillText}>Vous</Text>
-                        </View>
-                      )}
-                    </View>
-
-                    <Text variant="bodySmall" style={{ color: tokens.textSecondary }}>
-                      {u.email}
-                    </Text>
-
-                    <Text variant="labelSmall" style={{ color: tokens.textSecondary, marginTop: 2 }}>
-                      Coloc : {u.groupId ? `🏠 ${u.groupId}` : 'Aucune'} · Inscrit le{' '}
-                      {u.createdAt ? new Date(u.createdAt).toLocaleDateString('fr-FR') : 'N/C'}
-                    </Text>
-                  </View>
-
-                  {/* Status Badges */}
-                  <View style={styles.badgeColumn}>
-                    {isSuspended ? (
-                      <View style={[styles.statusBadge, { backgroundColor: 'rgba(255, 69, 58, 0.15)' }]}>
-                        <Text style={{ fontSize: 11, fontWeight: '800', color: tokens.error }}>
-                          🚫 Suspendu
-                        </Text>
-                      </View>
-                    ) : (
-                      <View style={[styles.statusBadge, { backgroundColor: 'rgba(52, 199, 89, 0.15)' }]}>
-                        <Text style={{ fontSize: 11, fontWeight: '800', color: tokens.secondary }}>
-                          ✓ Actif
-                        </Text>
-                      </View>
-                    )}
-
-                    {isSuperAdmin && (
-                      <View style={[styles.statusBadge, { backgroundColor: 'rgba(255, 214, 10, 0.2)', marginTop: 4 }]}>
-                        <Text style={{ fontSize: 11, fontWeight: '800', color: '#B45309' }}>
-                          👑 SuperAdmin
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-                </View>
-
-                {/* Suspension reason banner if suspended */}
-                {isSuspended && u.suspendedReason && (
-                  <View
-                    style={[
-                      styles.reasonBox,
-                      {
-                        backgroundColor: isDark ? 'rgba(255, 69, 58, 0.08)' : 'rgba(255, 69, 58, 0.06)',
-                        borderColor: tokens.error,
-                      },
-                    ]}
-                  >
-                    <Text style={{ fontSize: 11, color: tokens.error, fontWeight: '700' }}>
-                      Motif : "{u.suspendedReason}"
-                    </Text>
-                  </View>
-                )}
-
-                {/* Action Buttons Row */}
-                <View style={styles.actionsRow}>
-                  {/* Suspend or Reactivate button */}
-                  {isSuspended ? (
-                    <Button
-                      mode="contained"
-                      buttonColor={tokens.secondary}
-                      textColor="#FFFFFF"
-                      compact
-                      icon="check-circle"
-                      onPress={() => handleReactivateUser(u)}
-                      style={styles.actionBtn}
-                      labelStyle={{ fontSize: 12, fontWeight: '800' }}
-                    >
-                      Réactiver
-                    </Button>
-                  ) : (
-                    <Button
-                      mode="outlined"
-                      textColor={tokens.error}
-                      compact
-                      icon="block-helper"
-                      disabled={isSelf}
-                      onPress={() => {
-                        soundService.playPopSound();
-                        setSuspendModalUser(u);
-                        setSuspendReason('Non-respect des règles de vie commune');
-                      }}
-                      style={[styles.actionBtn, { borderColor: tokens.error }]}
-                      labelStyle={{ fontSize: 12, fontWeight: '800' }}
-                    >
-                      Suspendre
-                    </Button>
-                  )}
-
-                  {/* SuperAdmin toggle */}
-                  <Button
-                    mode="outlined"
-                    textColor={isSuperAdmin ? '#B45309' : tokens.text}
-                    compact
-                    icon="crown"
-                    disabled={isSelf}
-                    onPress={() => handleToggleSuperAdmin(u)}
-                    style={[styles.actionBtn, { borderColor: isSuperAdmin ? tokens.adminGold : tokens.border }]}
-                    labelStyle={{ fontSize: 12, fontWeight: '700' }}
-                  >
-                    {isSuperAdmin ? 'Rétrograder' : 'Promouvoir Admin'}
-                  </Button>
-
-                  {/* Delete button */}
-                  <Button
-                    mode="text"
-                    textColor={tokens.error}
-                    compact
-                    icon="delete-outline"
-                    disabled={isSelf}
-                    onPress={() => {
-                      soundService.playPopSound();
-                      setDeleteModalUser(u);
-                    }}
-                    style={styles.actionBtn}
-                    labelStyle={{ fontSize: 12, fontWeight: '700' }}
-                  >
-                    Supprimer
-                  </Button>
-                </View>
-              </View>
+                ) : null}
+                <Text
+                  style={[
+                    TYPOGRAPHY.caption,
+                    { color: selected ? chip.activeText : tokens.text },
+                  ]}
+                >
+                  {chip.label}
+                </Text>
+              </TouchableOpacity>
             );
           })}
         </ScrollView>
+      </View>
+
+      {/* Virtualized Users List (UX-33) */}
+      {loading && users.length === 0 ? (
+        <View
+          style={[
+            styles.skeletonWrapper,
+            {
+              paddingHorizontal: horizontalPadding,
+              maxWidth: contentMaxWidth,
+            },
+          ]}
+        >
+          <CardListSkeleton
+            count={4}
+            variant="card"
+            accessibilityLabel={t('adminLoadingUsers')}
+          />
+        </View>
+      ) : (
+        <FlatList
+          data={filteredUsers}
+          keyExtractor={(item) => item.uid}
+          renderItem={renderUserItem}
+          contentContainerStyle={[
+            styles.listContent,
+            {
+              paddingHorizontal: horizontalPadding,
+              maxWidth: contentMaxWidth,
+            },
+          ]}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          ItemSeparatorComponent={() => <View style={styles.separator} />}
+          ListEmptyComponent={
+            <View
+              style={[
+                styles.emptyCard,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="account-search-outline"
+                size={36}
+                color={tokens.textTertiary}
+                importantForAccessibility="no"
+              />
+              <Text
+                style={[
+                  TYPOGRAPHY.subtitle,
+                  styles.emptyTitle,
+                  { color: tokens.text },
+                ]}
+              >
+                {t('adminNoUsersFound')}
+              </Text>
+              <Text
+                style={[
+                  TYPOGRAPHY.body,
+                  styles.emptySub,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {t('adminTryAdjustFilters')}
+              </Text>
+            </View>
+          }
+        />
       )}
 
       {/* Suspend Reason Dialog */}
-      <Portal>
-        <Dialog
-          visible={Boolean(suspendModalUser)}
-          onDismiss={() => setSuspendModalUser(null)}
-          style={{ backgroundColor: tokens.card, borderRadius: 24 }}
-        >
-          <Dialog.Title style={{ fontWeight: '900', color: tokens.text }}>
-            🚫 Restreindre l'accès au compte
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.text, marginBottom: 12 }}>
-              L'utilisateur{' '}
-              <Text style={{ fontWeight: '800' }}>{suspendModalUser?.displayName}</Text> (
-              {suspendModalUser?.email}) sera immédiatement bloqué sur l'écran d'accès restreint.
-            </Text>
-
-            <TextInput
-              label="Motif explicite de la restriction"
-              value={suspendReason}
-              onChangeText={setSuspendReason}
-              mode="outlined"
-              multiline
-              numberOfLines={3}
-              textColor={tokens.text}
-              outlineColor={tokens.borderSubtle}
-              activeOutlineColor={tokens.error}
-              style={{ backgroundColor: 'transparent' }}
-            />
-          </Dialog.Content>
-          <Dialog.Actions>
+      <AccessibleDialog
+        visible={Boolean(suspendModalUser)}
+        onDismiss={() => !submittingAction && setSuspendModalUser(null)}
+        title={t('adminSuspendDialogTitle')}
+        variant="auto"
+        actions={
+          <>
             <Button
+              mode="text"
               onPress={() => setSuspendModalUser(null)}
               textColor={tokens.textSecondary}
               disabled={submittingAction}
+              contentStyle={styles.touchBtnContent}
             >
-              Annuler
+              {t('cancel')}
             </Button>
             <Button
+              mode="contained"
               onPress={handleConfirmSuspend}
-              textColor="#FFFFFF"
+              textColor={tokens.onError}
               buttonColor={tokens.error}
               loading={submittingAction}
               disabled={submittingAction}
-              style={{ borderRadius: 16 }}
+              contentStyle={styles.touchBtnContent}
+              style={styles.dialogPrimaryBtn}
             >
-              Confirmer la suspension
+              {t('adminSuspendBtn')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
-
-        {/* Delete Confirmation Dialog */}
-        <Dialog
-          visible={Boolean(deleteModalUser)}
-          onDismiss={() => setDeleteModalUser(null)}
-          style={{ backgroundColor: tokens.card, borderRadius: 24 }}
+          </>
+        }
+      >
+        <Text
+          style={[
+            TYPOGRAPHY.body,
+            { color: tokens.text, marginBottom: SPACING.lg },
+          ]}
         >
-          <Dialog.Title style={{ fontWeight: '900', color: tokens.error }}>
-            ⚠️ Supprimer définitivement l'utilisateur ?
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.text }}>
-              Êtes-vous certain de vouloir supprimer le compte de{' '}
-              <Text style={{ fontWeight: '800' }}>{deleteModalUser?.displayName}</Text> (
-              {deleteModalUser?.email}) ?
-            </Text>
-            <Text variant="bodySmall" style={{ color: tokens.error, marginTop: 8 }}>
-              Cette action est irréversible et supprimera également toutes ses appartenances de colocation.
-            </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
+          {t('adminSuspendDialogBody', {
+            name: suspendModalUser?.displayName || t('adminUnnamedUser'),
+            email: suspendModalUser?.email || '',
+          })}
+        </Text>
+
+        <Text
+          style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}
+        >
+          {t('adminSuspendReasonLabel')}
+        </Text>
+        <TextInput
+          value={suspendReason}
+          onChangeText={setSuspendReason}
+          mode="outlined"
+          multiline
+          numberOfLines={3}
+          placeholder={t('adminSuspendDefaultReason')}
+          textColor={tokens.text}
+          outlineColor={tokens.borderInput}
+          activeOutlineColor={tokens.error}
+          style={{ backgroundColor: tokens.inputBg }}
+          disabled={submittingAction}
+          accessibilityLabel={t('adminSuspendReasonLabel')}
+        />
+      </AccessibleDialog>
+
+      {/* Promote / Demote Super-Admin Confirmation Dialog (UX-14) */}
+      <AccessibleDialog
+        visible={Boolean(roleModalUser)}
+        onDismiss={() => !submittingAction && setRoleModalUser(null)}
+        title={
+          roleModalUser && adminService.isSuperAdmin(roleModalUser)
+            ? t('adminDemoteConfirmTitle')
+            : t('adminPromoteConfirmTitle')
+        }
+        variant="auto"
+        actions={
+          <>
             <Button
+              mode="text"
+              onPress={() => setRoleModalUser(null)}
+              textColor={tokens.textSecondary}
+              disabled={submittingAction}
+              contentStyle={styles.touchBtnContent}
+            >
+              {t('cancel')}
+            </Button>
+            <Button
+              mode="contained"
+              onPress={handleConfirmToggleSuperAdmin}
+              buttonColor={
+                roleModalUser && adminService.isSuperAdmin(roleModalUser)
+                  ? tokens.warning
+                  : tokens.adminGoldBg
+              }
+              textColor={
+                roleModalUser && adminService.isSuperAdmin(roleModalUser)
+                  ? tokens.onWarning
+                  : tokens.adminGoldText
+              }
+              loading={submittingAction}
+              disabled={submittingAction}
+              contentStyle={styles.touchBtnContent}
+              style={styles.dialogPrimaryBtn}
+            >
+              {t('confirm')}
+            </Button>
+          </>
+        }
+      >
+        <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+          {roleModalUser && adminService.isSuperAdmin(roleModalUser)
+            ? t('adminDemoteConfirmBody', {
+                name: roleModalUser.displayName || roleModalUser.email,
+              })
+            : t('adminPromoteConfirmBody', {
+                name: roleModalUser?.displayName || roleModalUser?.email || '',
+              })}
+        </Text>
+      </AccessibleDialog>
+
+      {/* Delete User Confirmation Dialog (with typed-name check) */}
+      <AccessibleDialog
+        visible={Boolean(deleteModalUser)}
+        onDismiss={() => !submittingAction && setDeleteModalUser(null)}
+        title={t('adminDeleteUserTitle')}
+        variant="auto"
+        actions={
+          <>
+            <Button
+              mode="text"
               onPress={() => setDeleteModalUser(null)}
               textColor={tokens.textSecondary}
               disabled={submittingAction}
+              contentStyle={styles.touchBtnContent}
             >
-              Annuler
+              {t('cancel')}
             </Button>
             <Button
+              mode="contained"
               onPress={handleConfirmDelete}
-              textColor="#FFFFFF"
+              textColor={tokens.onError}
               buttonColor={tokens.error}
               loading={submittingAction}
-              disabled={submittingAction}
-              style={{ borderRadius: 16 }}
+              disabled={submittingAction || !isDeleteNameValid}
+              contentStyle={styles.touchBtnContent}
+              style={styles.dialogPrimaryBtn}
             >
-              Supprimer définitivement
+              {t('deleteAccountConfirm')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
+          </>
+        }
+      >
+        <Text
+          style={[
+            TYPOGRAPHY.body,
+            { color: tokens.text, marginBottom: SPACING.lg },
+          ]}
+        >
+          {t('adminDeleteUserBody', {
+            name: deleteModalUser?.displayName || t('adminUnnamedUser'),
+            email: deleteModalUser?.email || '',
+          })}
+        </Text>
 
-      {/* Snackbar feedback */}
+        <Text
+          style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}
+        >
+          {t('adminTypeNameToConfirm', { name: deleteExpectedName })}
+        </Text>
+        <TextInput
+          value={deleteConfirmInput}
+          onChangeText={(val) => {
+            setDeleteConfirmInput(val);
+            if (deleteConfirmError) setDeleteConfirmError(null);
+          }}
+          mode="outlined"
+          placeholder={t('adminTypeNamePlaceholder')}
+          textColor={tokens.text}
+          outlineColor={tokens.borderInput}
+          activeOutlineColor={tokens.error}
+          style={{ backgroundColor: tokens.inputBg }}
+          disabled={submittingAction}
+          accessibilityLabel={t('adminTypeNameToConfirm', {
+            name: deleteExpectedName,
+          })}
+        />
+        {deleteConfirmError ? (
+          <HelperText type="error" visible>
+            {deleteConfirmError}
+          </HelperText>
+        ) : null}
+      </AccessibleDialog>
+
+      {/* Accessible Snackbar */}
       <Snackbar
         visible={Boolean(snackbarMessage)}
         onDismiss={() => setSnackbarMessage(null)}
         duration={3500}
-        style={{ backgroundColor: tokens.card, borderColor: tokens.border, borderWidth: 1 }}
+        wrapperStyle={{ bottom: snackbarBottom, zIndex: 9999 }}
+        style={[
+          styles.snackbar,
+          { backgroundColor: tokens.snackbarBg, borderColor: tokens.borderSubtle },
+        ]}
       >
-        <Text style={{ color: tokens.text }}>{snackbarMessage}</Text>
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+        >
+          {snackbarMessage || ''}
+        </Text>
       </Snackbar>
     </View>
   );
@@ -517,108 +895,140 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   headerControls: {
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 8,
-    maxWidth: 900,
+    paddingTop: SPACING.md,
+    paddingBottom: SPACING.sm,
     width: '100%',
     alignSelf: 'center',
   },
   searchInput: {
-    marginBottom: 8,
-    backgroundColor: 'transparent',
+    marginBottom: SPACING.sm,
   },
   chipRow: {
     flexDirection: 'row',
-    marginBottom: 4,
+    gap: SPACING.sm,
+    paddingVertical: SPACING.xs,
   },
-  chip: {
-    marginRight: 8,
-    borderRadius: 16,
-  },
-  loadingContainer: {
-    paddingVertical: 60,
+  filterChip: {
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: SPACING.xs,
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.lg,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
   },
-  loadingText: {
-    marginTop: 12,
-    fontWeight: '600',
-  },
-  emptyContainer: {
-    paddingVertical: 60,
-    alignItems: 'center',
-  },
-  listContent: {
-    padding: 16,
-    paddingBottom: 40,
-    maxWidth: 900,
+  skeletonWrapper: {
     width: '100%',
     alignSelf: 'center',
-    gap: 12,
+    paddingTop: SPACING.md,
+  },
+  listContent: {
+    paddingTop: SPACING.sm,
+    paddingBottom: 48,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  separator: {
+    height: SPACING.md,
   },
   userCard: {
-    padding: 16,
-    borderRadius: 22,
-    borderWidth: 1.5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 12,
-    elevation: 2,
+    padding: SPACING.lg,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
   },
   userCardHeader: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
+    gap: SPACING.md,
   },
   userInfo: {
     flex: 1,
-    marginLeft: 12,
+    minWidth: 0,
   },
   userNameRow: {
     flexDirection: 'row',
     alignItems: 'center',
-  },
-  userName: {
-    fontWeight: '800',
+    gap: SPACING.sm,
   },
   selfPill: {
-    marginLeft: 8,
-    backgroundColor: 'rgba(10, 132, 255, 0.15)',
-    paddingHorizontal: 6,
+    paddingHorizontal: SPACING.sm,
     paddingVertical: 2,
-    borderRadius: 8,
+    borderRadius: RADII.sm,
   },
-  selfPillText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#0A84FF',
+  emailText: {
+    marginTop: 2,
   },
-  badgeColumn: {
-    alignItems: 'flex-end',
+  metaText: {
+    marginTop: SPACING.xs,
+    fontWeight: '400',
+  },
+  badgeRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACING.sm,
+    marginTop: SPACING.md,
   },
   statusBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.xs,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.xs,
+    borderRadius: RADII.pill,
+  },
+  pillText: {
+    fontSize: 12,
+    lineHeight: 16,
   },
   reasonBox: {
-    marginTop: 10,
-    padding: 8,
-    borderRadius: 10,
+    marginTop: SPACING.md,
+    padding: SPACING.md,
+    borderRadius: RADII.sm,
     borderWidth: 1,
   },
   actionsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 14,
-    paddingTop: 12,
+    gap: SPACING.sm,
+    marginTop: SPACING.md,
+    paddingTop: SPACING.md,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(150, 150, 150, 0.2)',
   },
   actionBtn: {
-    borderRadius: 14,
+    borderRadius: RADII.md,
+  },
+  touchBtnContent: {
+    minHeight: SPACING.touchMin,
+  },
+  actionBtnLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  fieldLabel: {
+    marginBottom: SPACING.xs,
+  },
+  dialogPrimaryBtn: {
+    borderRadius: RADII.md,
+  },
+  emptyCard: {
+    alignItems: 'center',
+    padding: SPACING.xxl,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    marginTop: SPACING.md,
+  },
+  emptyTitle: {
+    marginTop: SPACING.md,
+    textAlign: 'center',
+  },
+  emptySub: {
+    marginTop: SPACING.xs,
+    textAlign: 'center',
+  },
+  snackbar: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
   },
 });
 

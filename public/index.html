@@ -1,18 +1,28 @@
 <!DOCTYPE html>
-<html lang="%LANG_ISO_CODE%">
+<html lang="fr">
   <head>
     <meta charset="utf-8" />
     <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>ColocManager — Gestion de Colocation</title>
     <meta name="description" content="Gestion des achats et du nettoyage équitable en colocation" />
-    <meta name="theme-color" content="#4F46E5" />
+    <meta name="theme-color" content="#F2ECE2" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="ColocManager" />
     <meta name="application-name" content="ColocManager" />
     <meta name="format-detection" content="telephone=no" />
+
+    <!-- Sync initial theme-color with OS color scheme before first paint -->
+    <script>
+      (function() {
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          meta.setAttribute('content', '#121212');
+        }
+      })();
+    </script>
 
     <!-- Web App Manifest -->
     <link rel="manifest" href="/manifest.json" />
@@ -91,7 +101,7 @@
       }
     </style>
 
-    <!-- Global layout, responsive containment, and zero-overflow rules -->
+    <!-- Global layout, WCAG 2.2 focus visibility, safe scroll padding, and adaptive root -->
     <style id="expo-reset">
       *, *::before, *::after {
         box-sizing: border-box;
@@ -99,33 +109,55 @@
       html,
       body {
         width: 100%;
+        min-height: 100dvh;
         height: 100%;
         margin: 0;
         padding: 0;
         overflow-x: hidden;
-        background-color: #0F172A;
+        background-color: #F2ECE2;
+        scroll-padding-bottom: 112px;
         -webkit-font-smoothing: antialiased;
         -moz-osx-font-smoothing: grayscale;
         -webkit-tap-highlight-color: transparent;
       }
-      body {
-        overflow: hidden;
+      @media (prefers-color-scheme: dark) {
+        html,
+        body {
+          background-color: #121212;
+        }
       }
       #root {
         display: flex;
         flex-direction: column;
         width: 100%;
         max-width: 100%;
-        margin: 0 auto;
+        min-height: 100dvh;
         height: 100%;
+        margin: 0 auto;
         position: relative;
         overflow-x: hidden;
+        scroll-padding-bottom: 112px;
       }
-      @media (min-width: 768px) {
-        #root {
-          max-width: 1100px;
-          box-shadow: 0 0 40px rgba(0, 0, 0, 0.25);
+      div {
+        scroll-padding-bottom: 112px;
+      }
+      :focus-visible {
+        outline: 3px solid #005CC5;
+        outline-offset: 2px;
+        border-radius: 6px;
+      }
+      @media (prefers-color-scheme: dark) {
+        :focus-visible {
+          outline-color: #8CC9FF;
         }
+      }
+      html[data-theme="dark"] :focus-visible,
+      html[style*="color-scheme: dark"] :focus-visible {
+        outline-color: #8CC9FF;
+      }
+      html[data-theme="light"] :focus-visible,
+      html[style*="color-scheme: light"] :focus-visible {
+        outline-color: #005CC5;
       }
     </style>
   </head>

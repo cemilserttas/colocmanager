@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   View,
   StyleSheet,
@@ -6,31 +6,51 @@ import {
   Switch,
   TouchableOpacity,
   Platform,
+  Linking,
+  Share,
+  TextInput as RNTextInput,
 } from 'react-native';
 import {
   Text,
   Button,
   TextInput,
   Avatar,
-  Dialog,
-  Portal,
   Snackbar,
   Divider,
   SegmentedButtons,
-  Chip,
+  HelperText,
+  ActivityIndicator,
 } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Clipboard from 'expo-clipboard';
 import * as Notifications from 'expo-notifications';
 import { useAuth } from '../../hooks/useAuth';
 import { useGroup } from '../../hooks/useGroup';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { PWA_BANNER_DISMISSED_KEY } from '../../components/common/PwaGuidanceBanner';
-import { useThemeStore, getLiquidGlassTokens, ThemePreference } from '../../store/useThemeStore';
+import { useNotifications } from '../../hooks/useNotifications';
+import { usePwaBannerStore } from '../../components/common/PwaGuidanceBanner';
+import { AppHeader } from '../../components/common/AppHeader';
+import { NotificationBell } from '../../components/common/NotificationBell';
+import { AccessibleDialog } from '../../components/common/AccessibleDialog';
+import { useThemeStore, ThemePreference } from '../../store/useThemeStore';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
 import { useLanguageStore } from '../../store/useLanguageStore';
 import { useNotificationPreferences } from '../../store/useNotificationPreferences';
+import {
+  useWindowSizeClass,
+  useBottomChromeInset,
+} from '../../hooks/useAdaptiveLayout';
+import {
+  feedbackService,
+  useFeedbackStore,
+  FeedbackMode,
+} from '../../services/feedbackService';
+import { authService } from '../../services/authService';
 import { notificationService } from '../../services/notificationService';
-import { soundService } from '../../services/soundService';
 import { adminService } from '../../services/adminService';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
+
+const SUPPORT_EMAIL = 'support@colocmanager.app';
 
 interface ProfileScreenProps {
   navigation: {
@@ -40,18 +60,24 @@ interface ProfileScreenProps {
 }
 
 /**
- * User Profile & Settings Screen with Liquid Glass aesthetic,
- * Theme mode selection (System/Light/Dark), Erasmus bilingual toggle,
- * modular notification preferences, and admin space.
+ * Profile & Settings Screen (2026 4-Section Progressive Disclosure Architecture)
+ * 1. Identity (avatar, role, edit profile bottom sheet with atomic name/password updates)
+ * 2. My Flatshare (single entry to ManageMembers + Super-Admin portal if authorized)
+ * 3. Preferences (Appearance, Erasmus language, Haptics & sounds, Notifications + Quiet hours)
+ * 4. Privacy, Help & Account (RGPD Art. 13/17/20, support contact, collapsed Diagnostics, Calm Danger Zone)
  */
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
   const { isDark, themePreference, setThemePreference } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
-  const { t, erasmusMode, setErasmusMode } = useLanguageStore();
+  const tokens = getThemeTokens(isDark);
+  const { t, language, erasmusMode, setErasmusMode } = useLanguageStore();
+  const { horizontalPadding, formMaxWidth } = useWindowSizeClass();
+  const { snackbarBottom, scrollContentPaddingBottom } = useBottomChromeInset();
 
   const { user, logout, updateUserProfile, updatePassword } = useAuth();
   const { group, members, leaveGroup } = useGroup();
+  const { registerForNotifications } = useNotifications();
+  const { mode: feedbackMode, setFeedbackMode } = useFeedbackStore();
 
   const {
     notificationsEnabled,
@@ -59,174 +85,396 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
     cleaningReminders,
     adminUpdates,
     groupUpdates,
+    quietHoursEnabled,
+    quietHoursStart,
+    quietHoursEnd,
     setNotificationsEnabled,
     setShoppingReminders,
     setCleaningReminders,
     setAdminUpdates,
     setGroupUpdates,
+    setQuietHours,
   } = useNotificationPreferences();
 
-  // Edit profile dialog
+  // Edit profile sheet state
   const [editProfileVisible, setEditProfileVisible] = useState(false);
   const [newDisplayName, setNewDisplayName] = useState(user?.displayName || '');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [profileFormError, setProfileFormError] = useState<string | null>(null);
   const [updatingProfile, setUpdatingProfile] = useState(false);
+  const passwordInputRef = useRef<RNTextInput>(null);
+  const confirmPasswordInputRef = useRef<RNTextInput>(null);
 
-  // Leave group dialog
-  const [leaveGroupVisible, setLeaveGroupVisible] = useState(false);
-  const [leavingGroup, setLeavingGroup] = useState(false);
+  // Notifications preferences sheet
+  const [notifSheetVisible, setNotifSheetVisible] = useState(false);
+  const [togglingNotif, setTogglingNotif] = useState(false);
 
-  // Logout dialog
-  const [logoutVisible, setLogoutVisible] = useState(false);
-  const [loggingOut, setLoggingOut] = useState(false);
-
-  // Feedback states
-  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
-  const [snackbarVisible, setSnackbarVisible] = useState(false);
+  // Privacy / Export / Support / Diagnostics
+  const [privacyVisible, setPrivacyVisible] = useState(false);
+  const [exportingData, setExportingData] = useState(false);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
   const [pwaGuideVisible, setPwaGuideVisible] = useState(false);
   const [testingClosedPush, setTestingClosedPush] = useState(false);
+
+  // Calm Danger Zone dialogs
+  const [leaveGroupVisible, setLeaveGroupVisible] = useState(false);
+  const [leavingGroup, setLeavingGroup] = useState(false);
+  const [logoutVisible, setLogoutVisible] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [deleteAccountVisible, setDeleteAccountVisible] = useState(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [deleteConfirmError, setDeleteConfirmError] = useState<string | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+
+  // Snackbar
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
+
+  const showSnackbar = (message: string) => {
+    setSnackbarMessage(message);
+  };
 
   const isWebStandalone =
     Platform.OS === 'web' &&
     typeof window !== 'undefined' &&
-    ((window.navigator as any)?.standalone === true ||
+    ((window.navigator as { standalone?: boolean })?.standalone === true ||
       (typeof window.matchMedia === 'function' &&
         window.matchMedia('(display-mode: standalone)').matches));
 
   const isAdmin =
     Boolean(user?.uid) &&
     (group?.adminUid === user?.uid ||
-      members.some((m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'));
+      members.some(
+        (m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'
+      ));
 
+  const isSoleAdminWithOthers = isAdmin && members.length > 1;
   const isSuperAdmin = adminService.isSuperAdmin(user);
 
   const adminMember = members.find(
-    (m) => m.userId === group?.adminUid || m.id === group?.adminUid || m.role === 'admin'
+    (m) =>
+      m.userId === group?.adminUid ||
+      m.id === group?.adminUid ||
+      m.role === 'admin'
   );
-  const adminName = adminMember?.displayName || adminMember?.email || 'Administrateur';
+  const adminName = adminMember?.displayName || adminMember?.email || t('adminPillLabel');
+
+  const displayName = user?.displayName?.trim() || t('roommate');
+  const userEmail = user?.email || t('noEmail');
+  const initial = (user?.displayName || user?.email || 'U').charAt(0).toUpperCase();
+  const deleteConfirmTarget = user?.displayName?.trim() || user?.email?.trim() || 'DELETE';
+
+  const memberCountLabel =
+    members.length === 1
+      ? t('roommatesInGroupOne')
+      : t('roommatesInGroupMany', { count: members.length });
+
+  const openEditProfile = () => {
+    feedbackService.selection();
+    setNewDisplayName(user?.displayName || '');
+    setNewPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setNameError(null);
+    setPasswordError(null);
+    setConfirmError(null);
+    setProfileFormError(null);
+    setEditProfileVisible(true);
+  };
+
+  const closeEditProfile = () => {
+    if (updatingProfile) return;
+    setEditProfileVisible(false);
+    setNewPassword('');
+    setConfirmPassword('');
+    setNameError(null);
+    setPasswordError(null);
+    setConfirmError(null);
+    setProfileFormError(null);
+  };
 
   /**
-   * Toggles notification state and sends an immediate test notification to device/browser.
+   * UX-27 atomic separation:
+   * Saves displayName independently BEFORE attempting password update so
+   * `auth/requires-recent-login` on password NEVER discards the user's name change.
    */
-  const handleToggleNotifications = async (enabled: boolean) => {
-    soundService.playPopSound();
-    await setNotificationsEnabled(enabled);
-
-    if (enabled) {
-      soundService.playNotificationSound();
-      if (user?.uid) {
-        notificationService.registerForPushNotifications(user.uid).catch(() => {});
-        notificationService.registerWebPushSubscription(user.uid).catch(() => {});
-      }
-
-      const enabledTitle = erasmusMode
-        ? 'ColocManager notifications enabled!'
-        : 'Notifications ColocManager activées !';
-      const enabledBody = erasmusMode
-        ? "You will receive a direct reminder when it's your turn to buy or clean!"
-        : "Tu recevras un rappel direct quand c'est ton tour d'acheter ou de nettoyer !";
-
-      // 1. Web / PWA Notification
-      if (Platform.OS === 'web') {
-        try {
-          await notificationService.showSystemNotification(enabledTitle, enabledBody);
-        } catch {
-          // Ignore
-        }
-      } else {
-        // 2. Native Expo Notification
-        try {
-          const { status } = await Notifications.requestPermissionsAsync();
-          if (status === 'granted') {
-            await Notifications.scheduleNotificationAsync({
-              content: {
-                title: enabledTitle,
-                body: enabledBody,
-                sound: true,
-              },
-              trigger: null,
-            });
-          }
-        } catch {
-          // Ignore
-        }
-      }
-
-      setSnackbarMessage(t('notificationsEnabledMsg'));
-      setSnackbarVisible(true);
-    } else {
-      setSnackbarMessage(t('notificationsDisabledMsg'));
-      setSnackbarVisible(true);
-    }
-  };
-
-  const handleToggleErasmus = async (enabled: boolean) => {
-    soundService.playPopSound();
-    await setErasmusMode(enabled);
-    setSnackbarMessage(
-      enabled ? t('erasmusEnabledMsg') : t('erasmusDisabledMsg')
-    );
-    setSnackbarVisible(true);
-  };
-
   const handleSaveProfile = async () => {
     const trimmed = newDisplayName.trim();
+    let hasValidationError = false;
+
     if (!trimmed) {
-      setSnackbarMessage(t('nameEmptyError'));
-      setSnackbarVisible(true);
+      setNameError(t('nameEmptyError'));
+      hasValidationError = true;
+    } else {
+      setNameError(null);
+    }
+
+    if (newPassword.length > 0 && newPassword.length < 6) {
+      setPasswordError(t('passwordTooShortError'));
+      hasValidationError = true;
+    } else {
+      setPasswordError(null);
+    }
+
+    if (newPassword.length > 0 && newPassword !== confirmPassword) {
+      setConfirmError(t('passwordMismatchError'));
+      hasValidationError = true;
+    } else {
+      setConfirmError(null);
+    }
+
+    if (hasValidationError) {
+      feedbackService.error();
       return;
     }
 
-    if (newPassword) {
-      if (newPassword.length < 6) {
-        setSnackbarMessage(t('passwordTooShortError'));
-        setSnackbarVisible(true);
-        return;
-      }
-      if (newPassword !== confirmPassword) {
-        setSnackbarMessage(t('passwordMismatchError'));
-        setSnackbarVisible(true);
-        return;
-      }
-    }
-
     setUpdatingProfile(true);
+    setProfileFormError(null);
+    let nameUpdated = false;
+
     try {
-      if (newPassword && updatePassword) {
-        await updatePassword(newPassword);
-      }
-      if (updateUserProfile) {
+      const currentName = (user?.displayName || '').trim();
+      if (trimmed !== currentName && updateUserProfile) {
         await updateUserProfile({ displayName: trimmed });
+        nameUpdated = true;
       }
+
+      if (newPassword.length > 0 && updatePassword) {
+        try {
+          await updatePassword(newPassword);
+        } catch (pwErr: unknown) {
+          const cleanPwError = sanitizeClientError(
+            pwErr,
+            language,
+            t('profileUpdateError')
+          );
+          setProfileFormError(cleanPwError);
+          feedbackService.error();
+          if (nameUpdated) {
+            showSnackbar(t('profileUpdateSuccess'));
+          }
+          return;
+        }
+      }
+
       setEditProfileVisible(false);
       setNewPassword('');
       setConfirmPassword('');
-      soundService.playSuccessSound();
-      setSnackbarMessage(t('profileUpdateSuccess'));
-      setSnackbarVisible(true);
+      feedbackService.success();
+      showSnackbar(t('profileUpdateSuccess'));
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : t('profileUpdateError');
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
+      const message = sanitizeClientError(err, language, t('profileUpdateError'));
+      setProfileFormError(message);
+      feedbackService.error();
     } finally {
       setUpdatingProfile(false);
     }
   };
 
+  const handleToggleNotifications = async (enabled: boolean) => {
+    if (togglingNotif) return;
+    feedbackService.selection();
+    setTogglingNotif(true);
+
+    try {
+      if (enabled) {
+        const granted = await registerForNotifications(user?.uid);
+        if (granted) {
+          feedbackService.success();
+          showSnackbar(t('notificationsEnabledMsg'));
+        } else {
+          feedbackService.warning();
+          showSnackbar(t('testPushPermissionNeeded'));
+        }
+      } else {
+        await setNotificationsEnabled(false);
+        showSnackbar(t('notificationsDisabledMsg'));
+      }
+    } catch (err: unknown) {
+      feedbackService.error();
+      showSnackbar(sanitizeClientError(err, language));
+    } finally {
+      setTogglingNotif(false);
+    }
+  };
+
+  const handleLanguageChange = async (value: string) => {
+    const enableEn = value === 'en';
+    if (enableEn === erasmusMode) return;
+    feedbackService.selection();
+    await setErasmusMode(enableEn);
+    const nextT = useLanguageStore.getState().t;
+    showSnackbar(enableEn ? nextT('erasmusEnabledMsg') : nextT('erasmusDisabledMsg'));
+  };
+
+  const handleThemeChange = (value: string) => {
+    feedbackService.selection();
+    setThemePreference(value as ThemePreference);
+  };
+
+  const handleFeedbackModeChange = async (value: string) => {
+    await setFeedbackMode(value as FeedbackMode);
+    if (value !== 'silent') {
+      feedbackService.selection();
+    }
+  };
+
+  const handleExportData = async () => {
+    if (!user?.uid || exportingData) return;
+    feedbackService.selection();
+    setExportingData(true);
+
+    try {
+      const payload = await authService.exportUserData(user.uid);
+      const json = JSON.stringify(payload, null, 2);
+      const dateSlug = new Date().toISOString().slice(0, 10);
+      const filename = `colocmanager-export-${dateSlug}.json`;
+
+      if (
+        Platform.OS === 'web' &&
+        typeof document !== 'undefined' &&
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined'
+      ) {
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(url);
+      } else {
+        try {
+          await Share.share({
+            title: filename,
+            message: json,
+          });
+        } catch {
+          await Clipboard.setStringAsync(json);
+        }
+      }
+
+      feedbackService.success();
+      showSnackbar(t('exportSuccess'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      showSnackbar(sanitizeClientError(err, language, t('exportError')));
+    } finally {
+      setExportingData(false);
+    }
+  };
+
+  const handleContactSupport = () => {
+    feedbackService.selection();
+    const mailUrl = `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent('ColocManager Support')}`;
+    Linking.openURL(mailUrl).catch(() => {
+      showSnackbar(t('contactSupportSub'));
+    });
+  };
+
+  const handleCopySupportEmail = async () => {
+    feedbackService.selection();
+    try {
+      await Clipboard.setStringAsync(SUPPORT_EMAIL);
+      showSnackbar(t('supportEmailCopied'));
+    } catch {
+      showSnackbar(SUPPORT_EMAIL);
+    }
+  };
+
+  /**
+   * UX-36 fix: Only shows success toast when OS/browser notification permission is actually granted.
+   */
+  const handleImmediatePushTest = async () => {
+    feedbackService.selection();
+
+    if (Platform.OS === 'web') {
+      const webPermissionGranted =
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted';
+
+      if (!webPermissionGranted) {
+        feedbackService.warning();
+        showSnackbar(t('testPushPermissionNeeded'));
+        return;
+      }
+    } else {
+      try {
+        const { status } = await Notifications.getPermissionsAsync();
+        if (status !== 'granted') {
+          feedbackService.warning();
+          showSnackbar(t('testPushPermissionNeeded'));
+          return;
+        }
+      } catch {
+        feedbackService.error();
+        showSnackbar(t('testPushFailed'));
+        return;
+      }
+    }
+
+    try {
+      await notificationService.showSystemNotification(
+        'ColocManager',
+        t('testImmediatePushBody'),
+        { notifId: `test-immediate-${Date.now()}` }
+      );
+      feedbackService.notification();
+      showSnackbar(t('testImmediatePushSent'));
+    } catch {
+      feedbackService.error();
+      showSnackbar(t('testPushFailed'));
+    }
+  };
+
+  const handleClosedAppPushTest = async () => {
+    if (testingClosedPush) return;
+    feedbackService.selection();
+    setTestingClosedPush(true);
+
+    try {
+      const ok = await notificationService.testClosedAppWebPush(user?.uid, 5, () => {
+        showSnackbar(t('testClosedPushScheduled'));
+      });
+      if (!ok) {
+        const permissionDenied =
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission !== 'granted';
+        feedbackService.warning();
+        showSnackbar(
+          permissionDenied ? t('testPushPermissionNeeded') : t('testPushFailed')
+        );
+      }
+    } finally {
+      setTestingClosedPush(false);
+    }
+  };
+
+  const handleResetPwaBanner = async () => {
+    feedbackService.selection();
+    await usePwaBannerStore.getState().reset();
+    showSnackbar(t('pwaBannerRestored'));
+  };
+
   const handleConfirmLeaveGroup = async () => {
-    if (isAdmin && members.length > 1) {
-      setSnackbarMessage(t('transferAdminBeforeLeave'));
-      setSnackbarVisible(true);
+    if (isSoleAdminWithOthers) {
       setLeaveGroupVisible(false);
+      navigation.navigate('ManageMembers');
       return;
     }
+
     setLeavingGroup(true);
     try {
       await leaveGroup();
-      soundService.playPopSound();
+      feedbackService.success();
       setLeaveGroupVisible(false);
       if (navigation.replace) {
         navigation.replace('JoinCreateGroup');
@@ -234,10 +482,9 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
         navigation.navigate('JoinCreateGroup');
       }
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Erreur lors du départ du groupe.';
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
+      feedbackService.error();
+      showSnackbar(sanitizeClientError(err, language));
+    } finally {
       setLeavingGroup(false);
     }
   };
@@ -246,784 +493,1583 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
     setLoggingOut(true);
     try {
       await logout();
-      soundService.playPopSound();
+      feedbackService.selection();
       setLogoutVisible(false);
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Erreur lors de la déconnexion.';
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
+      feedbackService.error();
+      showSnackbar(sanitizeClientError(err, language, t('logoutError')));
       setLoggingOut(false);
     }
   };
 
-  const initial = (user?.displayName || user?.email || 'U').charAt(0).toUpperCase();
+  const isDeleteMatch =
+    deleteConfirmInput.trim().toLowerCase() === deleteConfirmTarget.toLowerCase();
+
+  const handleConfirmDeleteAccount = async () => {
+    if (!user?.uid) return;
+    if (isSoleAdminWithOthers) {
+      setDeleteAccountVisible(false);
+      navigation.navigate('ManageMembers');
+      return;
+    }
+    if (!isDeleteMatch) {
+      setDeleteConfirmError(t('adminTypeNameMismatch'));
+      feedbackService.error();
+      return;
+    }
+
+    setDeletingAccount(true);
+    setDeleteConfirmError(null);
+    try {
+      await authService.deleteUserAccount(user.uid);
+      feedbackService.success();
+      setDeleteAccountVisible(false);
+      showSnackbar(t('deleteAccountSuccess'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      setDeleteConfirmError(sanitizeClientError(err, language));
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
 
   return (
     <View style={[styles.container, { backgroundColor: tokens.bg }]}>
+      <AppHeader
+        title={t('profile')}
+        rightSlot={<NotificationBell />}
+      />
+
       <ScrollView
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: 150 + insets.bottom }]}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingBottom: scrollContentPaddingBottom,
+            paddingLeft: Math.max(insets.left, horizontalPadding),
+            paddingRight: Math.max(insets.right, horizontalPadding),
+          },
+        ]}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
-        <View style={[styles.contentWrapper, { paddingTop: Math.max(insets.top, 14) }]}>
-          {/* User Profile Glass Card */}
+        <View style={[styles.contentColumn, { maxWidth: formMaxWidth }]}>
+          {/* SECTION 1 — IDENTITY */}
           <View
-            style={[
-              styles.profileHeader,
-              {
-                backgroundColor: tokens.card,
-                borderColor: tokens.border,
-              },
-            ]}
+            accessible={false}
+            style={styles.sectionBlock}
           >
-            <View style={styles.avatarWrapper}>
-              <Avatar.Text
-                size={76}
-                label={initial}
-                style={{ backgroundColor: isAdmin ? tokens.adminGold : tokens.primary }}
-              />
-              {isAdmin && (
-                <View style={styles.crownBadgeFloating}>
-                  <Text style={{ fontSize: 16 }}>👑</Text>
-                </View>
-              )}
-            </View>
-
-            <Text variant="headlineSmall" style={[styles.userName, { color: tokens.text }]}>
-              {user?.displayName || 'Colocataire'}
-            </Text>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary, marginTop: 2 }}>
-              {user?.email || 'email@exemple.com'}
+            <Text
+              accessibilityRole="header"
+              style={[TYPOGRAPHY.caption, styles.sectionTitle, { color: tokens.textSecondary }]}
+            >
+              {t('sectionIdentity')}
             </Text>
 
-            {/* Admin or Member Role Pill */}
-            {group && (
-              <View
-                style={[
-                  styles.rolePill,
-                  {
-                    backgroundColor: isAdmin ? 'rgba(255, 214, 10, 0.16)' : 'rgba(150, 150, 150, 0.12)',
-                    borderColor: isAdmin ? tokens.adminGold : tokens.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.rolePillText,
-                    { color: isAdmin ? (isDark ? '#FDE68A' : '#B45309') : tokens.textSecondary },
-                  ]}
-                >
-                  {isAdmin ? t('adminBadge') : `${t('memberBadge')} (Admin: ${adminName})`}
-                </Text>
-              </View>
-            )}
-          </View>
-
-          {/* Super-Administrator Portal Card (Application-wide control) */}
-          {isSuperAdmin && (
             <View
               style={[
-                styles.adminControlCard,
+                styles.card,
+                styles.identityCard,
                 {
-                  backgroundColor: isDark ? 'rgba(255, 214, 10, 0.15)' : 'rgba(255, 214, 10, 0.18)',
-                  borderColor: tokens.adminGold,
-                  borderWidth: 2,
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
                 },
               ]}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <Text style={{ fontSize: 28, marginRight: 10 }}>👑</Text>
-                <View style={{ flex: 1 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <Text variant="titleMedium" style={{ fontWeight: '900', color: isDark ? '#FDE68A' : '#78350F' }}>
-                      Portail Super-Administrateur
-                    </Text>
-                    <View style={styles.superAdminPill}>
-                      <Text style={styles.superAdminPillText}>GLOBAL</Text>
+              <View style={styles.identityHeaderRow}>
+                <View style={styles.avatarContainer}>
+                  <Avatar.Text
+                    size={64}
+                    label={initial}
+                    color={isAdmin ? tokens.adminGoldText : tokens.onPrimary}
+                    style={{
+                      backgroundColor: isAdmin ? tokens.adminGoldBg : tokens.primary,
+                    }}
+                  />
+                  {isAdmin && (
+                    <View
+                      style={[
+                        styles.crownBadge,
+                        {
+                          backgroundColor: tokens.adminGoldBg,
+                          borderColor: tokens.surfaceCard,
+                        },
+                      ]}
+                      importantForAccessibility="no-hide-descendants"
+                    >
+                      <MaterialCommunityIcons
+                        name="crown"
+                        size={14}
+                        color={tokens.adminGoldText}
+                      />
                     </View>
-                  </View>
-                  <Text variant="bodySmall" style={{ color: isDark ? '#FEF3C7' : '#92400E', marginTop: 2, lineHeight: 18 }}>
-                    Gérez l'ensemble des utilisateurs, restrictions d'accès, colocations, création directe de comptes et statistiques globales.
+                  )}
+                </View>
+
+                <View style={styles.identityMeta}>
+                  <Text
+                    style={[TYPOGRAPHY.title, { color: tokens.text }]}
+                    numberOfLines={2}
+                  >
+                    {displayName}
                   </Text>
+                  <Text
+                    style={[
+                      TYPOGRAPHY.body,
+                      styles.identityEmail,
+                      { color: tokens.textSecondary },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {userEmail}
+                  </Text>
+
+                  {group && (
+                    <View
+                      style={[
+                        styles.rolePill,
+                        {
+                          backgroundColor: isAdmin ? tokens.adminGoldBg : tokens.bg,
+                          borderColor: isAdmin ? tokens.adminGold : tokens.borderSubtle,
+                        },
+                      ]}
+                    >
+                      <MaterialCommunityIcons
+                        name={isAdmin ? 'crown-outline' : 'account-outline'}
+                        size={14}
+                        color={isAdmin ? tokens.adminGoldText : tokens.textSecondary}
+                        importantForAccessibility="no"
+                      />
+                      <Text
+                        style={[
+                          TYPOGRAPHY.caption,
+                          {
+                            color: isAdmin ? tokens.adminGoldText : tokens.textSecondary,
+                          },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {isAdmin
+                          ? t('adminBadge')
+                          : `${t('memberBadge')} · ${t('adminLabel')}${adminName}`}
+                      </Text>
+                    </View>
+                  )}
                 </View>
               </View>
 
               <Button
-                mode="contained"
-                buttonColor="#B45309"
-                textColor="#FFFFFF"
-                icon="shield-crown"
-                style={{ marginTop: 14, borderRadius: 16 }}
-                labelStyle={{ fontWeight: '900' }}
-                onPress={() => {
-                  soundService.playPopSound();
-                  navigation.navigate('AdminPortal');
-                }}
+                mode="outlined"
+                icon="account-edit-outline"
+                textColor={tokens.primary}
+                onPress={openEditProfile}
+                style={[styles.editProfileBtn, { borderColor: tokens.borderInput }]}
+                contentStyle={styles.touchButtonContent}
+                labelStyle={styles.buttonLabel}
+                accessibilityLabel={t('editProfile')}
               >
-                Ouvrir le Panneau Super-Admin →
+                {t('editProfile')}
               </Button>
             </View>
-          )}
+          </View>
 
-          {/* Admin Space Card */}
-          {isAdmin && (
+          {/* SECTION 2 — MY FLATSHARE */}
+          <View style={styles.sectionBlock}>
+            <Text
+              accessibilityRole="header"
+              style={[TYPOGRAPHY.caption, styles.sectionTitle, { color: tokens.textSecondary }]}
+            >
+              {t('sectionFlatshare')}
+            </Text>
+
             <View
               style={[
-                styles.adminControlCard,
+                styles.card,
                 {
-                  backgroundColor: isDark ? 'rgba(255, 214, 10, 0.1)' : 'rgba(255, 214, 10, 0.12)',
-                  borderColor: tokens.adminGold,
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
                 },
               ]}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <Text style={{ fontSize: 24, marginRight: 10 }}>👑</Text>
-                <View style={{ flex: 1 }}>
-                  <Text variant="titleMedium" style={{ fontWeight: '800', color: isDark ? '#FDE68A' : '#92400E' }}>
-                    Espace Administrateur
-                  </Text>
-                  <Text variant="bodySmall" style={{ color: isDark ? '#FEF3C7' : '#78350F', marginTop: 2, lineHeight: 18 }}>
-                    Vous gérez la colocation : membres, invitations, ordre de rotation et transfert d'admin.
-                  </Text>
-                </View>
-              </View>
-
-              <Button
-                mode="contained"
-                buttonColor={tokens.primary}
-                textColor="#FFFFFF"
-                style={{ marginTop: 12, borderRadius: 16 }}
+              <TouchableOpacity
+                activeOpacity={0.75}
                 onPress={() => {
-                  soundService.playPopSound();
+                  feedbackService.selection();
                   navigation.navigate('ManageMembers');
                 }}
+                accessibilityRole="button"
+                accessibilityLabel={`${t('membersTitle')} — ${group?.name || t('myColoc')}, ${memberCountLabel}`}
+                style={styles.listRow}
               >
-                👥 {t('membersTitle')} ({members.length})
-              </Button>
-            </View>
-          )}
-
-          {/* Section: Apparence Liquid Glass (Dark / Light / System) */}
-          <View style={[styles.sectionCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <Text style={[styles.sectionHeaderTitle, { color: tokens.textSecondary }]}>
-              {t('appearance')}
-            </Text>
-
-            <View style={{ paddingHorizontal: 16, paddingBottom: 12, paddingTop: 4 }}>
-              <SegmentedButtons
-                value={themePreference}
-                onValueChange={(val) => {
-                  soundService.playPopSound();
-                  setThemePreference(val as ThemePreference);
-                }}
-                buttons={[
-                  { value: 'system', label: `🌓 ${t('themeSystem')}` },
-                  { value: 'light', label: `☀️ ${t('themeLight')}` },
-                  { value: 'dark', label: `🌙 ${t('themeDark')}` },
-                ]}
-                style={{ borderRadius: 20 }}
-              />
-            </View>
-          </View>
-
-          {/* Section: Option Erasmus (English Translation) */}
-          <View style={[styles.sectionCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <Text style={[styles.sectionHeaderTitle, { color: tokens.textSecondary }]}>
-              INTERNATIONAL
-            </Text>
-
-            <View style={styles.settingRow}>
-              <View style={{ flex: 1, paddingRight: 12 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                  <Text style={{ fontSize: 18, marginRight: 8 }}>🌍</Text>
-                  <Text style={[styles.settingTitle, { color: tokens.text }]}>
-                    {t('erasmusMode')}
-                  </Text>
-                </View>
-                <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                  {t('erasmusSub')}
-                </Text>
-              </View>
-              <Switch
-                value={erasmusMode}
-                onValueChange={handleToggleErasmus}
-                thumbColor={erasmusMode ? tokens.primary : '#ccc'}
-                trackColor={{ true: 'rgba(10, 132, 255, 0.4)', false: '#CBD5E1' }}
-              />
-            </View>
-          </View>
-
-          {/* Section: Centre de Notifications Modulaires */}
-          <View style={[styles.sectionCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <Text style={[styles.sectionHeaderTitle, { color: tokens.textSecondary }]}>
-              {t('notifications').toUpperCase()}
-            </Text>
-
-            {/* Main Toggle */}
-            <View style={styles.settingRow}>
-              <View style={{ flex: 1, paddingRight: 12 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                  <Text style={{ fontSize: 18, marginRight: 8 }}>🔔</Text>
-                  <Text style={[styles.settingTitle, { color: tokens.text }]}>
-                    {t('liveNotifications')}
-                  </Text>
-                </View>
-                <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                  Activer ou désactiver les alertes automatiques
-                </Text>
-              </View>
-              <Switch
-                value={notificationsEnabled}
-                onValueChange={handleToggleNotifications}
-                thumbColor={notificationsEnabled ? tokens.primary : '#ccc'}
-                trackColor={{ true: 'rgba(10, 132, 255, 0.4)', false: '#CBD5E1' }}
-              />
-            </View>
-
-            {notificationsEnabled && (
-              <>
-                <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-                {/* Shopping Reminders Sub-toggle */}
-                <View style={styles.settingRow}>
-                  <View style={{ flex: 1, paddingRight: 12 }}>
-                    <Text style={[styles.subSettingTitle, { color: tokens.text }]}>
-                      🛒 {t('shoppingAlerts')}
-                    </Text>
-                    <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                      Alerte dès que c'est votre tour d'acheter
-                    </Text>
-                  </View>
-                  <Switch
-                    value={shoppingReminders}
-                    onValueChange={(val) => {
-                      soundService.playPopSound();
-                      setShoppingReminders(val);
-                    }}
-                    thumbColor={shoppingReminders ? tokens.success : '#ccc'}
-                  />
-                </View>
-
-                <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-                {/* Cleaning Reminders Sub-toggle */}
-                <View style={styles.settingRow}>
-                  <View style={{ flex: 1, paddingRight: 12 }}>
-                    <Text style={[styles.subSettingTitle, { color: tokens.text }]}>
-                      🧹 {t('cleaningAlerts')}
-                    </Text>
-                    <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                      Rappels de planning et corvées en retard
-                    </Text>
-                  </View>
-                  <Switch
-                    value={cleaningReminders}
-                    onValueChange={(val) => {
-                      soundService.playPopSound();
-                      setCleaningReminders(val);
-                    }}
-                    thumbColor={cleaningReminders ? tokens.secondary : '#ccc'}
-                  />
-                </View>
-
-                <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-                {/* Admin Updates Sub-toggle */}
-                <View style={styles.settingRow}>
-                  <View style={{ flex: 1, paddingRight: 12 }}>
-                    <Text style={[styles.subSettingTitle, { color: tokens.text }]}>
-                      📢 {t('adminAlerts')}
-                    </Text>
-                    <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                      {erasmusMode
-                        ? 'New products, chores, or admin updates'
-                        : "Nouveaux produits ou tâches ajoutés par l'admin"}
-                    </Text>
-                  </View>
-                  <Switch
-                    value={adminUpdates}
-                    onValueChange={(val) => {
-                      soundService.playPopSound();
-                      setAdminUpdates(val);
-                    }}
-                    thumbColor={adminUpdates ? tokens.warning : '#ccc'}
-                  />
-                </View>
-
-                <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-                {/* Group Updates Sub-toggle */}
-                <View style={styles.settingRow}>
-                  <View style={{ flex: 1, paddingRight: 12 }}>
-                    <Text style={[styles.subSettingTitle, { color: tokens.text }]}>
-                      👥 {erasmusMode ? 'Flatshare updates' : 'Vie de la colocation'}
-                    </Text>
-                    <Text style={[styles.settingSub, { color: tokens.textSecondary }]}>
-                      {erasmusMode
-                        ? 'Roommate arrivals and departures'
-                        : 'Arrivées et départs des colocataires'}
-                    </Text>
-                  </View>
-                  <Switch
-                    value={groupUpdates}
-                    onValueChange={(val) => {
-                      soundService.playPopSound();
-                      setGroupUpdates(val);
-                    }}
-                    thumbColor={groupUpdates ? tokens.primary : '#ccc'}
-                  />
-                </View>
-              </>
-            )}
-          </View>
-
-          {/* Section: Mode Application Web (PWA) */}
-          {Platform.OS === 'web' && (
-            <View style={[styles.sectionCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-              <Text style={[styles.sectionHeaderTitle, { color: tokens.textSecondary }]}>
-                APPLICATION WEB & PWA
-              </Text>
-
-              <View style={styles.settingRow}>
-                <View style={{ flex: 1, paddingRight: 12 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <Text style={{ fontSize: 18, marginRight: 8 }}>📲</Text>
-                    <Text style={[styles.settingTitle, { color: tokens.text }]}>
-                      {isWebStandalone ? 'Application Autonome (PWA)' : 'Navigateur Safari / Web'}
-                    </Text>
-                  </View>
-                  <Text style={[styles.settingSub, { color: isWebStandalone ? tokens.success : tokens.textSecondary }]}>
-                    {isWebStandalone
-                      ? '✓ Actif : ColocManager s\'exécute en plein écran sans barre d\'adresse ni barre de navigation.'
-                      : 'Actuellement dans un onglet web. Ajoutez ColocManager à votre écran d\'accueil pour masquer les barres Safari.'}
-                  </Text>
-                </View>
-                <Chip
-                  style={{
-                    backgroundColor: isWebStandalone
-                      ? 'rgba(16, 185, 129, 0.15)'
-                      : 'rgba(79, 70, 229, 0.15)',
-                  }}
-                  textStyle={{
-                    color: isWebStandalone ? '#10B981' : tokens.primary,
-                    fontWeight: '700',
-                    fontSize: 11,
-                  }}
-                  compact
+                <View
+                  style={[
+                    styles.rowIconBox,
+                    { backgroundColor: tokens.primarySoft },
+                  ]}
+                  importantForAccessibility="no-hide-descendants"
                 >
-                  {isWebStandalone ? 'Plein écran' : 'Onglet Web'}
-                </Chip>
-              </View>
+                  <MaterialCommunityIcons
+                    name="account-group-outline"
+                    size={22}
+                    color={tokens.primary}
+                  />
+                </View>
 
-              <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-              {/* Closed-app push notification test */}
-              <TouchableOpacity
-                disabled={testingClosedPush}
-                onPress={async () => {
-                  if (testingClosedPush) return;
-                  soundService.playPopSound();
-                  setTestingClosedPush(true);
-                  try {
-                    const ok = await notificationService.testClosedAppWebPush(
-                      user?.uid,
-                      5,
-                      () => {
-                        setSnackbarMessage(
-                          erasmusMode
-                            ? 'Scheduled in 5s! Close the app or lock your phone NOW.'
-                            : "Programmée dans 5s ! Fermez l'application ou verrouillez votre téléphone MAINTENANT."
-                        );
-                        setSnackbarVisible(true);
-                      }
-                    );
-                    if (!ok) {
-                      const permissionDenied =
-                        typeof window !== 'undefined' &&
-                        'Notification' in window &&
-                        Notification.permission !== 'granted';
-                      setSnackbarMessage(
-                        permissionDenied
-                          ? erasmusMode
-                            ? 'Please allow notifications in your browser to receive alerts.'
-                            : 'Veuillez autoriser les notifications dans votre navigateur pour recevoir les alertes.'
-                          : erasmusMode
-                            ? 'Unable to send the closed-app test notification right now.'
-                            : "Impossible d'envoyer la notification de test pour le moment."
-                      );
-                      setSnackbarVisible(true);
-                    }
-                  } finally {
-                    setTestingClosedPush(false);
-                  }
-                }}
-                style={[styles.actionListItem, testingClosedPush && { opacity: 0.6 }]}
-              >
-                <Text style={{ fontSize: 18, marginRight: 10 }}>⏳</Text>
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.actionListText, { color: tokens.primary, fontWeight: '700' }]}>
-                    {erasmusMode
-                      ? 'Test with app closed (in 5s)'
-                      : "Tester avec l'application fermée (dans 5s)"}
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]} numberOfLines={1}>
+                    {group?.name || t('membersTitle')}
                   </Text>
-                  <Text style={[styles.settingSub, { color: tokens.textSecondary, marginTop: 2, fontSize: 12 }]}>
-                    {erasmusMode
-                      ? 'Tap, then close the app or lock your screen to verify delivery'
-                      : "Appuyez, puis fermez l'app ou verrouillez l'écran pour tester la réception"}
+                  <Text
+                    style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}
+                    numberOfLines={1}
+                  >
+                    {memberCountLabel}
                   </Text>
                 </View>
-                <Text style={{ color: tokens.primary, fontSize: 18 }}>›</Text>
+
+                <MaterialCommunityIcons
+                  name="chevron-right"
+                  size={22}
+                  color={tokens.textTertiary}
+                  importantForAccessibility="no"
+                />
               </TouchableOpacity>
 
-              <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-              {/* Immediate notification test */}
-              <TouchableOpacity
-                onPress={async () => {
-                  soundService.playPopSound();
-                  await notificationService.showSystemNotification(
-                    'ColocManager',
-                    erasmusMode
-                      ? 'Test successful: your device receives flatshare notifications!'
-                      : 'Test réussi : votre téléphone reçoit bien les notifications de la colocation !',
-                    { notifId: `test-immediate-${Date.now()}` }
-                  );
-                  setSnackbarMessage(
-                    erasmusMode
-                      ? 'Immediate system notification sent!'
-                      : 'Notification système immédiate envoyée !'
-                  );
-                  setSnackbarVisible(true);
-                }}
-                style={styles.actionListItem}
-              >
-                <Text style={{ fontSize: 18, marginRight: 10 }}>📲</Text>
-                <Text style={[styles.actionListText, { color: tokens.text, fontWeight: '600' }]}>
-                  {erasmusMode
-                    ? 'Test an immediate notification'
-                    : 'Tester une notification immédiate'}
-                </Text>
-                <Text style={{ color: tokens.textSecondary, fontSize: 18 }}>›</Text>
-              </TouchableOpacity>
-
-              {!isWebStandalone && (
+              {isSuperAdmin && (
                 <>
-                  <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
+                  <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
                   <TouchableOpacity
+                    activeOpacity={0.75}
                     onPress={() => {
-                      soundService.playPopSound();
-                      setPwaGuideVisible(true);
+                      feedbackService.selection();
+                      navigation.navigate('AdminPortal');
                     }}
-                    style={styles.actionListItem}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('superAdminCardTitle')}
+                    style={styles.listRow}
                   >
-                    <Text style={{ fontSize: 18, marginRight: 10 }}>💡</Text>
-                    <Text style={[styles.actionListText, { color: tokens.primary, fontWeight: '700' }]}>
-                      Comment passer en application plein écran ?
-                    </Text>
-                    <Text style={{ color: tokens.primary, fontSize: 18 }}>›</Text>
-                  </TouchableOpacity>
+                    <View
+                      style={[
+                        styles.rowIconBox,
+                        { backgroundColor: tokens.adminGoldBg },
+                      ]}
+                      importantForAccessibility="no-hide-descendants"
+                    >
+                      <MaterialCommunityIcons
+                        name="shield-crown-outline"
+                        size={22}
+                        color={tokens.adminGoldText}
+                      />
+                    </View>
 
-                  <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-                  <TouchableOpacity
-                    onPress={async () => {
-                      soundService.playPopSound();
-                      try {
-                        await AsyncStorage.removeItem(PWA_BANNER_DISMISSED_KEY);
-                        setSnackbarMessage('Bandeau d\'installation réactivé sur l\'accueil.');
-                        setSnackbarVisible(true);
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    style={styles.actionListItem}
-                  >
-                    <Text style={{ fontSize: 18, marginRight: 10 }}>🔄</Text>
-                    <Text style={[styles.actionListText, { color: tokens.textSecondary, fontSize: 13 }]}>
-                      Réafficher le bandeau d'installation sur l'accueil
-                    </Text>
+                    <View style={styles.rowTextColumn}>
+                      <View style={styles.inlineBadgeRow}>
+                        <Text
+                          style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}
+                          numberOfLines={1}
+                        >
+                          {t('superAdminCardTitle')}
+                        </Text>
+                        <View
+                          style={[
+                            styles.smallBadge,
+                            { backgroundColor: tokens.adminGoldBg },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              TYPOGRAPHY.caption,
+                              styles.smallBadgeText,
+                              { color: tokens.adminGoldText },
+                            ]}
+                          >
+                            {t('superAdminCardBadge')}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text
+                        style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}
+                        numberOfLines={2}
+                      >
+                        {t('superAdminCardSub')}
+                      </Text>
+                    </View>
+
+                    <MaterialCommunityIcons
+                      name="chevron-right"
+                      size={22}
+                      color={tokens.textTertiary}
+                      importantForAccessibility="no"
+                    />
                   </TouchableOpacity>
                 </>
               )}
             </View>
-          )}
-
-          {/* Section: Compte & Colocation Actions */}
-          <View style={[styles.sectionCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <Text style={[styles.sectionHeaderTitle, { color: tokens.textSecondary }]}>
-              {t('myColoc')}
-            </Text>
-
-            <TouchableOpacity
-              onPress={() => {
-                soundService.playPopSound();
-                setNewDisplayName(user?.displayName || '');
-                setEditProfileVisible(true);
-              }}
-              style={styles.actionListItem}
-            >
-              <Text style={{ fontSize: 18, marginRight: 10 }}>✏️</Text>
-              <Text style={[styles.actionListText, { color: tokens.text }]}>{t('editProfile')}</Text>
-              <Text style={{ color: tokens.textSecondary, fontSize: 18 }}>›</Text>
-            </TouchableOpacity>
-
-            <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-            <TouchableOpacity
-              onPress={() => {
-                soundService.playPopSound();
-                navigation.navigate('ManageMembers');
-              }}
-              style={styles.actionListItem}
-            >
-              <Text style={{ fontSize: 18, marginRight: 10 }}>👥</Text>
-              <Text style={[styles.actionListText, { color: tokens.text }]}>{t('membersTitle')}</Text>
-              <Text style={{ color: tokens.textSecondary, fontSize: 18 }}>›</Text>
-            </TouchableOpacity>
-
-            <Divider style={{ backgroundColor: tokens.borderSubtle, marginHorizontal: 16 }} />
-
-            <TouchableOpacity
-              onPress={() => {
-                soundService.playPopSound();
-                if (isAdmin && members.length > 1) {
-                  setSnackbarMessage(t('transferAdminBeforeLeave'));
-                  setSnackbarVisible(true);
-                  return;
-                }
-                setLeaveGroupVisible(true);
-              }}
-              style={styles.actionListItem}
-            >
-              <Text style={{ fontSize: 18, marginRight: 10 }}>🚪</Text>
-              <Text style={[styles.actionListText, { color: tokens.warning }]}>{t('leaveGroup')}</Text>
-              <Text style={{ color: tokens.warning, fontSize: 18 }}>›</Text>
-            </TouchableOpacity>
           </View>
 
-          {/* Logout Button Card */}
-          <View style={[styles.sectionCard, styles.logoutCard, { backgroundColor: tokens.card, borderColor: tokens.border }]}>
-            <TouchableOpacity
-              onPress={() => {
-                soundService.playPopSound();
-                setLogoutVisible(true);
-              }}
-              style={styles.actionListItem}
+          {/* SECTION 3 — PREFERENCES */}
+          <View style={styles.sectionBlock}>
+            <Text
+              accessibilityRole="header"
+              style={[TYPOGRAPHY.caption, styles.sectionTitle, { color: tokens.textSecondary }]}
             >
-              <Text style={{ fontSize: 18, marginRight: 10 }}>🔴</Text>
-              <Text style={[styles.actionListText, { color: tokens.error, fontWeight: '800' }]}>
-                {t('logout')}
-              </Text>
-              <Text style={{ color: tokens.error, fontSize: 18 }}>›</Text>
-            </TouchableOpacity>
+              {t('sectionPreferences')}
+            </Text>
+
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              {/* Appearance */}
+              <View style={styles.controlGroup}>
+                <Text style={[TYPOGRAPHY.subtitle, styles.controlLabel, { color: tokens.text }]}>
+                  {t('appearanceLabel')}
+                </Text>
+                <SegmentedButtons
+                  value={themePreference}
+                  onValueChange={handleThemeChange}
+                  buttons={[
+                    {
+                      value: 'system',
+                      label: t('themeSystem'),
+                      icon: 'theme-light-dark',
+                      accessibilityLabel: `${t('appearanceLabel')}: ${t('themeSystem')}`,
+                    },
+                    {
+                      value: 'light',
+                      label: t('themeLight'),
+                      icon: 'white-balance-sunny',
+                      accessibilityLabel: `${t('appearanceLabel')}: ${t('themeLight')}`,
+                    },
+                    {
+                      value: 'dark',
+                      label: t('themeDark'),
+                      icon: 'weather-night',
+                      accessibilityLabel: `${t('appearanceLabel')}: ${t('themeDark')}`,
+                    },
+                  ]}
+                />
+              </View>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Language (FR / EN Erasmus) */}
+              <View style={styles.controlGroup}>
+                <Text style={[TYPOGRAPHY.subtitle, styles.controlLabel, { color: tokens.text }]}>
+                  {t('languageSection')}
+                </Text>
+                <SegmentedButtons
+                  value={erasmusMode ? 'en' : 'fr'}
+                  onValueChange={handleLanguageChange}
+                  buttons={[
+                    {
+                      value: 'fr',
+                      label: t('languageFrench'),
+                      icon: 'translate',
+                      accessibilityLabel: t('languageFrench'),
+                    },
+                    {
+                      value: 'en',
+                      label: t('languageEnglish'),
+                      icon: 'earth',
+                      accessibilityLabel: t('languageEnglish'),
+                    },
+                  ]}
+                />
+              </View>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Haptics & Sounds (UX-18) */}
+              <View style={styles.controlGroup}>
+                <Text style={[TYPOGRAPHY.subtitle, styles.controlLabel, { color: tokens.text }]}>
+                  {t('feedbackModeLabel')}
+                </Text>
+                <SegmentedButtons
+                  value={feedbackMode}
+                  onValueChange={handleFeedbackModeChange}
+                  buttons={[
+                    {
+                      value: 'all',
+                      label: t('feedbackAll'),
+                      accessibilityLabel: `${t('feedbackModeLabel')}: ${t('feedbackAll')}`,
+                    },
+                    {
+                      value: 'haptics',
+                      label: t('feedbackHaptics'),
+                      accessibilityLabel: `${t('feedbackModeLabel')}: ${t('feedbackHaptics')}`,
+                    },
+                    {
+                      value: 'silent',
+                      label: t('feedbackSilent'),
+                      accessibilityLabel: `${t('feedbackModeLabel')}: ${t('feedbackSilent')}`,
+                    },
+                  ]}
+                />
+              </View>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Notifications Row -> Dedicated Bottom Sheet */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  feedbackService.selection();
+                  setNotifSheetVisible(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={t('notifications')}
+                style={styles.listRow}
+              >
+                <View
+                  style={[
+                    styles.rowIconBox,
+                    {
+                      backgroundColor: notificationsEnabled
+                        ? tokens.successSoft
+                        : tokens.primarySoft,
+                    },
+                  ]}
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <MaterialCommunityIcons
+                    name={notificationsEnabled ? 'bell-ring-outline' : 'bell-off-outline'}
+                    size={22}
+                    color={notificationsEnabled ? tokens.success : tokens.primary}
+                  />
+                </View>
+
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                    {t('notifications')}
+                  </Text>
+                  <Text
+                    style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}
+                    numberOfLines={2}
+                  >
+                    {notificationsEnabled
+                      ? quietHoursEnabled
+                        ? `${t('notificationsEnabledMsg')} · ${t('quietHoursTitle')} (${t('quietHoursRange')})`
+                        : t('notificationsEnabledMsg')
+                      : t('notificationsDisabledMsg')}
+                  </Text>
+                </View>
+
+                <MaterialCommunityIcons
+                  name="chevron-right"
+                  size={22}
+                  color={tokens.textTertiary}
+                  importantForAccessibility="no"
+                />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {/* SECTION 4 — PRIVACY, HELP & ACCOUNT */}
+          <View style={styles.sectionBlock}>
+            <Text
+              accessibilityRole="header"
+              style={[TYPOGRAPHY.caption, styles.sectionTitle, { color: tokens.textSecondary }]}
+            >
+              {t('sectionPrivacyAccount')}
+            </Text>
+
+            <View
+              style={[
+                styles.card,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              {/* Privacy Policy (RGPD Art. 13) */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  feedbackService.selection();
+                  setPrivacyVisible(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={t('privacyPolicyTitle')}
+                style={styles.listRow}
+              >
+                <View
+                  style={[styles.rowIconBox, { backgroundColor: tokens.primarySoft }]}
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <MaterialCommunityIcons
+                    name="shield-lock-outline"
+                    size={22}
+                    color={tokens.primary}
+                  />
+                </View>
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                    {t('privacyPolicyTitle')}
+                  </Text>
+                </View>
+                <MaterialCommunityIcons
+                  name="chevron-right"
+                  size={22}
+                  color={tokens.textTertiary}
+                  importantForAccessibility="no"
+                />
+              </TouchableOpacity>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Export My Data (RGPD Art. 20) */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                disabled={exportingData}
+                onPress={handleExportData}
+                accessibilityRole="button"
+                accessibilityLabel={t('exportMyData')}
+                accessibilityState={{ busy: exportingData, disabled: exportingData }}
+                style={styles.listRow}
+              >
+                <View
+                  style={[styles.rowIconBox, { backgroundColor: tokens.primarySoft }]}
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <MaterialCommunityIcons
+                    name="database-export-outline"
+                    size={22}
+                    color={tokens.primary}
+                  />
+                </View>
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                    {t('exportMyData')}
+                  </Text>
+                  <Text
+                    style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}
+                    numberOfLines={2}
+                  >
+                    {t('exportMyDataSub')}
+                  </Text>
+                </View>
+                {exportingData ? (
+                  <ActivityIndicator size="small" color={tokens.primary} />
+                ) : (
+                  <MaterialCommunityIcons
+                    name="download-outline"
+                    size={22}
+                    color={tokens.primary}
+                    importantForAccessibility="no"
+                  />
+                )}
+              </TouchableOpacity>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Help & Support (WCAG 3.2.6 & DFA Art. 25) — sibling buttons, zero nesting */}
+              <View style={styles.supportRowContainer}>
+                <TouchableOpacity
+                  activeOpacity={0.75}
+                  onPress={handleContactSupport}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${t('contactSupport')} (${SUPPORT_EMAIL})`}
+                  style={styles.supportMainPressable}
+                >
+                  <View
+                    style={[styles.rowIconBox, { backgroundColor: tokens.primarySoft }]}
+                    importantForAccessibility="no-hide-descendants"
+                  >
+                    <MaterialCommunityIcons
+                      name="lifebuoy"
+                      size={22}
+                      color={tokens.primary}
+                    />
+                  </View>
+                  <View style={styles.rowTextColumn}>
+                    <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                      {t('contactSupport')}
+                    </Text>
+                    <Text
+                      style={[
+                        TYPOGRAPHY.caption,
+                        styles.rowSubtitle,
+                        { color: tokens.textSecondary },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {t('contactSupportSub')}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  activeOpacity={0.75}
+                  onPress={handleCopySupportEmail}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('copySupportEmail')}
+                  style={[
+                    styles.copyIconBtn,
+                    { backgroundColor: tokens.bg, borderColor: tokens.borderSubtle },
+                  ]}
+                >
+                  <MaterialCommunityIcons
+                    name="content-copy"
+                    size={20}
+                    color={tokens.primary}
+                    importantForAccessibility="no"
+                  />
+                </TouchableOpacity>
+              </View>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Collapsed Accordion: Advanced / Diagnostics (UX-14) */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  feedbackService.selection();
+                  setDiagnosticsExpanded((prev) => !prev);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={t('advancedDiagnostics')}
+                accessibilityState={{ expanded: diagnosticsExpanded }}
+                style={styles.listRow}
+              >
+                <View
+                  style={[styles.rowIconBox, { backgroundColor: tokens.bg }]}
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <MaterialCommunityIcons
+                    name="tune-variant"
+                    size={22}
+                    color={tokens.textSecondary}
+                  />
+                </View>
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                    {t('advancedDiagnostics')}
+                  </Text>
+                </View>
+                <MaterialCommunityIcons
+                  name={diagnosticsExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={22}
+                  color={tokens.textSecondary}
+                  importantForAccessibility="no"
+                />
+              </TouchableOpacity>
+
+              {diagnosticsExpanded && (
+                <View
+                  style={[
+                    styles.diagnosticsPanel,
+                    {
+                      backgroundColor: tokens.bg,
+                      borderColor: tokens.borderSubtle,
+                    },
+                  ]}
+                >
+                  {Platform.OS === 'web' && (
+                    <View style={styles.diagnosticStatusRow}>
+                      <View style={styles.rowTextColumn}>
+                        <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                          {isWebStandalone
+                            ? t('standaloneStatusActive')
+                            : t('standaloneStatusBrowser')}
+                        </Text>
+                        <Text
+                          style={[
+                            TYPOGRAPHY.caption,
+                            styles.rowSubtitle,
+                            { color: tokens.textSecondary },
+                          ]}
+                        >
+                          {isWebStandalone
+                            ? t('standaloneDescActive')
+                            : t('standaloneDescBrowser')}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.statusChip,
+                          {
+                            backgroundColor: isWebStandalone
+                              ? tokens.successSoft
+                              : tokens.primarySoft,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            TYPOGRAPHY.caption,
+                            {
+                              color: isWebStandalone ? tokens.success : tokens.primary,
+                            },
+                          ]}
+                        >
+                          {isWebStandalone
+                            ? t('standaloneChipActive')
+                            : t('standaloneChipBrowser')}
+                        </Text>
+                      </View>
+                    </View>
+                  )}
+
+                  {/* Immediate push test */}
+                  <TouchableOpacity
+                    activeOpacity={0.75}
+                    onPress={handleImmediatePushTest}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('testImmediatePushTitle')}
+                    style={styles.diagnosticActionRow}
+                  >
+                    <MaterialCommunityIcons
+                      name="bell-check-outline"
+                      size={20}
+                      color={tokens.primary}
+                      importantForAccessibility="no"
+                    />
+                    <Text style={[TYPOGRAPHY.body, styles.diagnosticActionText, { color: tokens.text }]}>
+                      {t('testImmediatePushTitle')}
+                    </Text>
+                    <MaterialCommunityIcons
+                      name="chevron-right"
+                      size={20}
+                      color={tokens.textTertiary}
+                      importantForAccessibility="no"
+                    />
+                  </TouchableOpacity>
+
+                  {/* 5s closed-app push test (Web) */}
+                  {Platform.OS === 'web' && (
+                    <TouchableOpacity
+                      activeOpacity={0.75}
+                      disabled={testingClosedPush}
+                      onPress={handleClosedAppPushTest}
+                      accessibilityRole="button"
+                      accessibilityLabel={t('testClosedPushTitle')}
+                      accessibilityState={{
+                        busy: testingClosedPush,
+                        disabled: testingClosedPush,
+                      }}
+                      style={[
+                        styles.diagnosticActionRow,
+                        testingClosedPush && { opacity: 0.6 },
+                      ]}
+                    >
+                      <MaterialCommunityIcons
+                        name="timer-sand"
+                        size={20}
+                        color={tokens.primary}
+                        importantForAccessibility="no"
+                      />
+                      <View style={styles.rowTextColumn}>
+                        <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+                          {t('testClosedPushTitle')}
+                        </Text>
+                        <Text
+                          style={[
+                            TYPOGRAPHY.caption,
+                            { color: tokens.textSecondary, marginTop: 2 },
+                          ]}
+                        >
+                          {t('testClosedPushSub')}
+                        </Text>
+                      </View>
+                      <MaterialCommunityIcons
+                        name="chevron-right"
+                        size={20}
+                        color={tokens.textTertiary}
+                        importantForAccessibility="no"
+                      />
+                    </TouchableOpacity>
+                  )}
+
+                  {/* PWA Guide & Re-show install banner */}
+                  {Platform.OS === 'web' && !isWebStandalone && (
+                    <>
+                      <TouchableOpacity
+                        activeOpacity={0.75}
+                        onPress={() => {
+                          feedbackService.selection();
+                          setPwaGuideVisible(true);
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={t('pwaHowToInstall')}
+                        style={styles.diagnosticActionRow}
+                      >
+                        <MaterialCommunityIcons
+                          name="cellphone-arrow-down"
+                          size={20}
+                          color={tokens.primary}
+                          importantForAccessibility="no"
+                        />
+                        <Text
+                          style={[TYPOGRAPHY.body, styles.diagnosticActionText, { color: tokens.text }]}
+                        >
+                          {t('pwaHowToInstall')}
+                        </Text>
+                        <MaterialCommunityIcons
+                          name="chevron-right"
+                          size={20}
+                          color={tokens.textTertiary}
+                          importantForAccessibility="no"
+                        />
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        activeOpacity={0.75}
+                        onPress={handleResetPwaBanner}
+                        accessibilityRole="button"
+                        accessibilityLabel={t('pwaShowBannerAgain')}
+                        style={styles.diagnosticActionRow}
+                      >
+                        <MaterialCommunityIcons
+                          name="refresh"
+                          size={20}
+                          color={tokens.textSecondary}
+                          importantForAccessibility="no"
+                        />
+                        <Text
+                          style={[
+                            TYPOGRAPHY.body,
+                            styles.diagnosticActionText,
+                            { color: tokens.textSecondary },
+                          ]}
+                        >
+                          {t('pwaShowBannerAgain')}
+                        </Text>
+                      </TouchableOpacity>
+                    </>
+                  )}
+                </View>
+              )}
+
+              <Divider style={[styles.dangerDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Calm Danger Zone: Leave Flatshare */}
+              {group && (
+                <>
+                  <TouchableOpacity
+                    activeOpacity={0.75}
+                    onPress={() => {
+                      feedbackService.selection();
+                      setLeaveGroupVisible(true);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('leaveGroup')}
+                    style={styles.listRow}
+                  >
+                    <View
+                      style={[styles.rowIconBox, { backgroundColor: tokens.warningSoft }]}
+                      importantForAccessibility="no-hide-descendants"
+                    >
+                      <MaterialCommunityIcons
+                        name="exit-run"
+                        size={22}
+                        color={tokens.warning}
+                      />
+                    </View>
+                    <View style={styles.rowTextColumn}>
+                      <Text style={[TYPOGRAPHY.subtitle, { color: tokens.warning }]}>
+                        {t('leaveGroup')}
+                      </Text>
+                    </View>
+                    <MaterialCommunityIcons
+                      name="chevron-right"
+                      size={22}
+                      color={tokens.warning}
+                      importantForAccessibility="no"
+                    />
+                  </TouchableOpacity>
+                  <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+                </>
+              )}
+
+              {/* Calm Danger Zone: Logout */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  feedbackService.selection();
+                  setLogoutVisible(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={t('logout')}
+                style={styles.listRow}
+              >
+                <View
+                  style={[styles.rowIconBox, { backgroundColor: tokens.errorSoft }]}
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <MaterialCommunityIcons
+                    name="logout"
+                    size={22}
+                    color={tokens.error}
+                  />
+                </View>
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.error }]}>
+                    {t('logout')}
+                  </Text>
+                </View>
+                <MaterialCommunityIcons
+                  name="chevron-right"
+                  size={22}
+                  color={tokens.error}
+                  importantForAccessibility="no"
+                />
+              </TouchableOpacity>
+
+              <Divider style={[styles.rowDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+              {/* Calm Danger Zone: Delete Account (RGPD Art. 17 & DFA Art. 23-24) */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  feedbackService.selection();
+                  setDeleteConfirmInput('');
+                  setDeleteConfirmError(null);
+                  setDeleteAccountVisible(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={t('deleteAccountButton')}
+                style={styles.listRow}
+              >
+                <View
+                  style={[styles.rowIconBox, { backgroundColor: tokens.errorSoft }]}
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <MaterialCommunityIcons
+                    name="account-remove-outline"
+                    size={22}
+                    color={tokens.error}
+                  />
+                </View>
+                <View style={styles.rowTextColumn}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.error }]}>
+                    {t('deleteAccountButton')}
+                  </Text>
+                </View>
+                <MaterialCommunityIcons
+                  name="chevron-right"
+                  size={22}
+                  color={tokens.error}
+                  importantForAccessibility="no"
+                />
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
       </ScrollView>
 
-      {/* Edit Profile Dialog */}
-      <Portal>
-        <Dialog
-          visible={editProfileVisible}
-          onDismiss={() => {
-            setEditProfileVisible(false);
-            setNewPassword('');
-            setConfirmPassword('');
-          }}
-          style={[styles.dialog, { backgroundColor: isDark ? '#141624' : '#FFFFFF', borderColor: tokens.border }]}
-        >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800' }}>{t('editProfile')}</Dialog.Title>
-          <Dialog.Content>
-            <TextInput
-              label={t('nameLabel')}
-              value={newDisplayName}
-              onChangeText={setNewDisplayName}
-              mode="outlined"
-              style={{ marginTop: 6 }}
-              textColor={tokens.text}
-              disabled={updatingProfile}
-            />
-            <TextInput
-              label={t('newPasswordOptional')}
-              value={newPassword}
-              onChangeText={setNewPassword}
-              secureTextEntry={!showPassword}
-              mode="outlined"
-              style={{ marginTop: 12 }}
-              textColor={tokens.text}
-              disabled={updatingProfile}
-              right={
-                <TextInput.Icon
-                  icon={showPassword ? 'eye-off' : 'eye'}
-                  onPress={() => setShowPassword(!showPassword)}
-                />
-              }
-            />
-            {newPassword.length > 0 && (
-              <TextInput
-                label={t('confirmNewPassword')}
-                value={confirmPassword}
-                onChangeText={setConfirmPassword}
-                secureTextEntry={!showPassword}
-                mode="outlined"
-                style={{ marginTop: 12 }}
-                textColor={tokens.text}
-                disabled={updatingProfile}
-              />
-            )}
-          </Dialog.Content>
-          <Dialog.Actions>
+      {/* Edit Profile Bottom Sheet / Modal */}
+      <AccessibleDialog
+        visible={editProfileVisible}
+        onDismiss={closeEditProfile}
+        title={t('editProfile')}
+        variant="auto"
+        actions={
+          <>
             <Button
-              onPress={() => {
-                setEditProfileVisible(false);
-                setNewPassword('');
-                setConfirmPassword('');
-              }}
+              mode="text"
+              onPress={closeEditProfile}
               textColor={tokens.textSecondary}
+              disabled={updatingProfile}
+              contentStyle={styles.touchButtonContent}
             >
               {t('cancel')}
             </Button>
             <Button
               mode="contained"
               buttonColor={tokens.primary}
-              textColor="#FFFFFF"
+              textColor={tokens.onPrimary}
               onPress={handleSaveProfile}
               loading={updatingProfile}
+              disabled={updatingProfile}
+              contentStyle={styles.touchButtonContent}
+              style={styles.dialogPrimaryBtn}
             >
               {t('save')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
+          </>
+        }
+      >
+        <View style={styles.formFieldGroup}>
+          <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+            {t('nameLabel')}
+          </Text>
+          <TextInput
+            value={newDisplayName}
+            onChangeText={(text) => {
+              setNewDisplayName(text);
+              if (nameError) setNameError(null);
+            }}
+            mode="outlined"
+            placeholder={t('nameLabel')}
+            autoComplete="name"
+            textContentType="name"
+            returnKeyType="next"
+            onSubmitEditing={() => passwordInputRef.current?.focus()}
+            textColor={tokens.text}
+            outlineColor={tokens.borderInput}
+            activeOutlineColor={tokens.primary}
+            style={{ backgroundColor: tokens.inputBg }}
+            error={Boolean(nameError)}
+            disabled={updatingProfile}
+            accessibilityLabel={t('nameLabel')}
+          />
+          {nameError ? (
+            <HelperText type="error" visible>
+              {nameError}
+            </HelperText>
+          ) : null}
+        </View>
 
-        {/* Leave Group Dialog */}
-        <Dialog
-          visible={leaveGroupVisible}
-          onDismiss={() => setLeaveGroupVisible(false)}
-          style={[styles.dialog, { backgroundColor: isDark ? '#141624' : '#FFFFFF', borderColor: tokens.border }]}
-        >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800' }}>Quitter la colocation</Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary, lineHeight: 22 }}>
-              Êtes-vous certain de vouloir quitter "{group?.name || 'la colocation'}" ? Vos tâches et
-              tours d'achat seront immédiatement réattribués.
+        <View style={styles.formFieldGroup}>
+          <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+            {t('newPasswordOptional')}
+          </Text>
+          <TextInput
+            ref={passwordInputRef}
+            value={newPassword}
+            onChangeText={(text) => {
+              setNewPassword(text);
+              if (passwordError) setPasswordError(null);
+            }}
+            mode="outlined"
+            placeholder={t('adminInitialPasswordPlaceholder')}
+            secureTextEntry={!showPassword}
+            autoComplete="password-new"
+            textContentType="newPassword"
+            returnKeyType={newPassword.length > 0 ? 'next' : 'done'}
+            onSubmitEditing={() => {
+              if (newPassword.length > 0) {
+                confirmPasswordInputRef.current?.focus();
+              } else {
+                void handleSaveProfile();
+              }
+            }}
+            textColor={tokens.text}
+            outlineColor={tokens.borderInput}
+            activeOutlineColor={tokens.primary}
+            style={{ backgroundColor: tokens.inputBg }}
+            error={Boolean(passwordError)}
+            disabled={updatingProfile}
+            accessibilityLabel={t('newPasswordOptional')}
+            right={
+              <TextInput.Icon
+                icon={showPassword ? 'eye-off-outline' : 'eye-outline'}
+                onPress={() => setShowPassword((prev) => !prev)}
+                accessibilityLabel={showPassword ? t('hidePassword') : t('showPassword')}
+              />
+            }
+          />
+          {passwordError ? (
+            <HelperText type="error" visible>
+              {passwordError}
+            </HelperText>
+          ) : null}
+        </View>
+
+        {newPassword.length > 0 && (
+          <View style={styles.formFieldGroup}>
+            <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+              {t('confirmNewPassword')}
             </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setLeaveGroupVisible(false)} textColor={tokens.textSecondary}>Annuler</Button>
+            <TextInput
+              ref={confirmPasswordInputRef}
+              value={confirmPassword}
+              onChangeText={(text) => {
+                setConfirmPassword(text);
+                if (confirmError) setConfirmError(null);
+              }}
+              mode="outlined"
+              placeholder={t('confirmNewPassword')}
+              secureTextEntry={!showPassword}
+              autoComplete="password-new"
+              textContentType="newPassword"
+              returnKeyType="done"
+              onSubmitEditing={handleSaveProfile}
+              textColor={tokens.text}
+              outlineColor={tokens.borderInput}
+              activeOutlineColor={tokens.primary}
+              style={{ backgroundColor: tokens.inputBg }}
+              error={Boolean(confirmError)}
+              disabled={updatingProfile}
+              accessibilityLabel={t('confirmNewPassword')}
+            />
+            {confirmError ? (
+              <HelperText type="error" visible>
+                {confirmError}
+              </HelperText>
+            ) : null}
+          </View>
+        )}
+
+        {profileFormError ? (
+          <View
+            style={[
+              styles.inlineErrorBox,
+              { backgroundColor: tokens.errorSoft, borderColor: tokens.error },
+            ]}
+          >
+            <Text style={[TYPOGRAPHY.caption, { color: tokens.error }]}>
+              {profileFormError}
+            </Text>
+          </View>
+        ) : null}
+      </AccessibleDialog>
+
+      {/* Notifications & Quiet Hours Sheet (UX-25) */}
+      <AccessibleDialog
+        visible={notifSheetVisible}
+        onDismiss={() => setNotifSheetVisible(false)}
+        title={t('notifications')}
+        variant="auto"
+        actions={
+          <Button
+            mode="contained"
+            buttonColor={tokens.primary}
+            textColor={tokens.onPrimary}
+            onPress={() => setNotifSheetVisible(false)}
+            contentStyle={styles.touchButtonContent}
+            style={styles.dialogPrimaryBtn}
+          >
+            {t('close')}
+          </Button>
+        }
+      >
+        <View style={styles.switchRow}>
+          <View style={styles.rowTextColumn}>
+            <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+              {t('liveNotifications')}
+            </Text>
+            <Text style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}>
+              {t('liveNotificationsSub')}
+            </Text>
+          </View>
+          <Switch
+            value={notificationsEnabled}
+            onValueChange={handleToggleNotifications}
+            disabled={togglingNotif}
+            accessibilityRole="switch"
+            accessibilityLabel={t('liveNotifications')}
+            accessibilityState={{ checked: notificationsEnabled, disabled: togglingNotif }}
+            thumbColor={notificationsEnabled ? tokens.primary : tokens.textTertiary}
+            trackColor={{ true: tokens.primarySoft, false: tokens.borderSubtle }}
+          />
+        </View>
+
+        {notificationsEnabled && (
+          <>
+            <Divider style={[styles.sheetDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+            <View style={styles.switchRow}>
+              <View style={styles.rowTextColumn}>
+                <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                  {t('shoppingAlerts')}
+                </Text>
+                <Text style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}>
+                  {t('shoppingAlertsSub')}
+                </Text>
+              </View>
+              <Switch
+                value={shoppingReminders}
+                onValueChange={(val) => {
+                  feedbackService.selection();
+                  void setShoppingReminders(val);
+                }}
+                accessibilityRole="switch"
+                accessibilityLabel={t('shoppingAlerts')}
+                accessibilityState={{ checked: shoppingReminders }}
+                thumbColor={shoppingReminders ? tokens.success : tokens.textTertiary}
+                trackColor={{ true: tokens.successSoft, false: tokens.borderSubtle }}
+              />
+            </View>
+
+            <Divider style={[styles.sheetDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+            <View style={styles.switchRow}>
+              <View style={styles.rowTextColumn}>
+                <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                  {t('cleaningAlerts')}
+                </Text>
+                <Text style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}>
+                  {t('cleaningAlertsSub')}
+                </Text>
+              </View>
+              <Switch
+                value={cleaningReminders}
+                onValueChange={(val) => {
+                  feedbackService.selection();
+                  void setCleaningReminders(val);
+                }}
+                accessibilityRole="switch"
+                accessibilityLabel={t('cleaningAlerts')}
+                accessibilityState={{ checked: cleaningReminders }}
+                thumbColor={cleaningReminders ? tokens.primary : tokens.textTertiary}
+                trackColor={{ true: tokens.primarySoft, false: tokens.borderSubtle }}
+              />
+            </View>
+
+            <Divider style={[styles.sheetDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+            <View style={styles.switchRow}>
+              <View style={styles.rowTextColumn}>
+                <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                  {t('adminAlerts')}
+                </Text>
+                <Text style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}>
+                  {t('adminAlertsSub')}
+                </Text>
+              </View>
+              <Switch
+                value={adminUpdates}
+                onValueChange={(val) => {
+                  feedbackService.selection();
+                  void setAdminUpdates(val);
+                }}
+                accessibilityRole="switch"
+                accessibilityLabel={t('adminAlerts')}
+                accessibilityState={{ checked: adminUpdates }}
+                thumbColor={adminUpdates ? tokens.warning : tokens.textTertiary}
+                trackColor={{ true: tokens.warningSoft, false: tokens.borderSubtle }}
+              />
+            </View>
+
+            <Divider style={[styles.sheetDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+            <View style={styles.switchRow}>
+              <View style={styles.rowTextColumn}>
+                <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                  {t('groupAlerts')}
+                </Text>
+                <Text style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}>
+                  {t('groupAlertsSub')}
+                </Text>
+              </View>
+              <Switch
+                value={groupUpdates}
+                onValueChange={(val) => {
+                  feedbackService.selection();
+                  void setGroupUpdates(val);
+                }}
+                accessibilityRole="switch"
+                accessibilityLabel={t('groupAlerts')}
+                accessibilityState={{ checked: groupUpdates }}
+                thumbColor={groupUpdates ? tokens.primary : tokens.textTertiary}
+                trackColor={{ true: tokens.primarySoft, false: tokens.borderSubtle }}
+              />
+            </View>
+
+            <Divider style={[styles.sheetDivider, { backgroundColor: tokens.borderSubtle }]} />
+
+            {/* Quiet Hours 22:00 - 08:00 (UX-25) */}
+            <View style={styles.switchRow}>
+              <View style={styles.rowTextColumn}>
+                <View style={styles.inlineBadgeRow}>
+                  <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+                    {t('quietHoursTitle')}
+                  </Text>
+                  <View
+                    style={[
+                      styles.smallBadge,
+                      { backgroundColor: tokens.primarySoft },
+                    ]}
+                  >
+                    <Text style={[TYPOGRAPHY.caption, { color: tokens.primary }]}>
+                      {t('quietHoursRange')}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={[TYPOGRAPHY.caption, styles.rowSubtitle, { color: tokens.textSecondary }]}>
+                  {t('quietHoursSub')}
+                </Text>
+              </View>
+              <Switch
+                value={quietHoursEnabled}
+                onValueChange={(val) => {
+                  feedbackService.selection();
+                  void setQuietHours(val, quietHoursStart, quietHoursEnd);
+                }}
+                accessibilityRole="switch"
+                accessibilityLabel={`${t('quietHoursTitle')} ${t('quietHoursRange')}`}
+                accessibilityState={{ checked: quietHoursEnabled }}
+                thumbColor={quietHoursEnabled ? tokens.primary : tokens.textTertiary}
+                trackColor={{ true: tokens.primarySoft, false: tokens.borderSubtle }}
+              />
+            </View>
+          </>
+        )}
+      </AccessibleDialog>
+
+      {/* Privacy Policy Dialog (RGPD Art. 13) */}
+      <AccessibleDialog
+        visible={privacyVisible}
+        onDismiss={() => setPrivacyVisible(false)}
+        title={t('privacyPolicyTitle')}
+        variant="auto"
+        actions={
+          <Button
+            mode="contained"
+            buttonColor={tokens.primary}
+            textColor={tokens.onPrimary}
+            onPress={() => setPrivacyVisible(false)}
+            contentStyle={styles.touchButtonContent}
+            style={styles.dialogPrimaryBtn}
+          >
+            {t('gotIt')}
+          </Button>
+        }
+      >
+        <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+          {t('privacyPolicyBody')}
+        </Text>
+      </AccessibleDialog>
+
+      {/* PWA Install Guide Dialog */}
+      <AccessibleDialog
+        visible={pwaGuideVisible}
+        onDismiss={() => setPwaGuideVisible(false)}
+        title={t('pwaGuideTitle')}
+        variant="auto"
+        actions={
+          <Button
+            mode="contained"
+            buttonColor={tokens.primary}
+            textColor={tokens.onPrimary}
+            onPress={() => setPwaGuideVisible(false)}
+            contentStyle={styles.touchButtonContent}
+            style={styles.dialogPrimaryBtn}
+          >
+            {t('gotIt')}
+          </Button>
+        }
+      >
+        <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary, marginBottom: SPACING.lg }]}>
+          {t('pwaGuideBody')}
+        </Text>
+        <View style={styles.guideStep}>
+          <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+            {t('pwaStep1Title')}
+          </Text>
+          <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary, marginTop: 2 }]}>
+            {t('pwaStep1Body')}
+          </Text>
+        </View>
+        <View style={styles.guideStep}>
+          <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+            {t('pwaStep2Title')}
+          </Text>
+          <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary, marginTop: 2 }]}>
+            {t('pwaStep2Body')}
+          </Text>
+        </View>
+        <View style={styles.guideStep}>
+          <Text style={[TYPOGRAPHY.subtitle, { color: tokens.text }]}>
+            {t('pwaStep3Title')}
+          </Text>
+          <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary, marginTop: 2 }]}>
+            {t('pwaStep3Body')}
+          </Text>
+        </View>
+      </AccessibleDialog>
+
+      {/* Leave Flatshare Dialog (UX-27 direct 1-tap Transfer Admin button when sole admin) */}
+      <AccessibleDialog
+        visible={leaveGroupVisible}
+        onDismiss={() => !leavingGroup && setLeaveGroupVisible(false)}
+        title={t('leaveGroupTitle')}
+        variant="auto"
+        actions={
+          <>
             <Button
-              textColor={tokens.warning}
-              onPress={handleConfirmLeaveGroup}
-              loading={leavingGroup}
+              mode="text"
+              onPress={() => setLeaveGroupVisible(false)}
+              textColor={tokens.textSecondary}
+              disabled={leavingGroup}
+              contentStyle={styles.touchButtonContent}
             >
-              Quitter
+              {t('cancel')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
+            {isSoleAdminWithOthers ? (
+              <Button
+                mode="contained"
+                buttonColor={tokens.primary}
+                textColor={tokens.onPrimary}
+                icon="account-switch-outline"
+                onPress={handleConfirmLeaveGroup}
+                contentStyle={styles.touchButtonContent}
+                style={styles.dialogPrimaryBtn}
+              >
+                {t('goToTransferAdmin')}
+              </Button>
+            ) : (
+              <Button
+                mode="contained"
+                buttonColor={tokens.warning}
+                textColor={tokens.onWarning}
+                onPress={handleConfirmLeaveGroup}
+                loading={leavingGroup}
+                disabled={leavingGroup}
+                contentStyle={styles.touchButtonContent}
+                style={styles.dialogPrimaryBtn}
+              >
+                {t('leaveGroupAction')}
+              </Button>
+            )}
+          </>
+        }
+      >
+        <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+          {isSoleAdminWithOthers
+            ? t('leaveGroupAdminBlocked')
+            : t('leaveGroupBody', { name: group?.name || t('myColoc') })}
+        </Text>
+      </AccessibleDialog>
 
-        {/* Logout Dialog */}
-        <Dialog
-          visible={logoutVisible}
-          onDismiss={() => setLogoutVisible(false)}
-          style={[styles.dialog, { backgroundColor: isDark ? '#141624' : '#FFFFFF', borderColor: tokens.border }]}
-        >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800' }}>Déconnexion</Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary }}>
-              Voulez-vous vraiment vous déconnecter de ColocManager ?
-            </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setLogoutVisible(false)} textColor={tokens.textSecondary}>Annuler</Button>
+      {/* Logout Dialog */}
+      <AccessibleDialog
+        visible={logoutVisible}
+        onDismiss={() => !loggingOut && setLogoutVisible(false)}
+        title={t('logoutConfirmTitle')}
+        variant="auto"
+        actions={
+          <>
             <Button
-              textColor={tokens.error}
-              onPress={handleConfirmLogout}
-              loading={loggingOut}
+              mode="text"
+              onPress={() => setLogoutVisible(false)}
+              textColor={tokens.textSecondary}
+              disabled={loggingOut}
+              contentStyle={styles.touchButtonContent}
             >
-              Déconnexion
+              {t('cancel')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
-
-        {/* PWA Mode Explanation Dialog */}
-        <Dialog
-          visible={pwaGuideVisible}
-          onDismiss={() => setPwaGuideVisible(false)}
-          style={{
-            backgroundColor: isDark ? '#141624' : '#FFFFFF',
-            borderRadius: 24,
-            borderColor: tokens.border,
-            borderWidth: 1,
-            maxWidth: 480,
-            alignSelf: 'center',
-            width: '92%',
-          }}
-        >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800', textAlign: 'center' }}>
-            📲 Mode Application Web
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary, marginBottom: 12 }}>
-              Pour exécuter ColocManager en véritable application (plein écran sans barres Safari) et recevoir les alertes push sur votre écran verrouillé :
-            </Text>
-
-            <View style={{ marginBottom: 10 }}>
-              <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 14 }}>
-                1. Ouvrez dans Safari
-              </Text>
-              <Text style={{ color: tokens.textSecondary, fontSize: 13, marginTop: 2 }}>
-                Si vous êtes dans une vue intégrée, touchez la boussole 🧭 en bas à droite pour ouvrir Safari.
-              </Text>
-            </View>
-
-            <View style={{ marginBottom: 10 }}>
-              <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 14 }}>
-                2. Touchez le bouton Partager 📤
-              </Text>
-              <Text style={{ color: tokens.textSecondary, fontSize: 13, marginTop: 2 }}>
-                Dans la barre du bas de Safari, appuyez sur l'icône de partage (carré avec flèche vers le haut).
-              </Text>
-            </View>
-
-            <View style={{ marginBottom: 10 }}>
-              <Text style={{ color: tokens.text, fontWeight: '700', fontSize: 14 }}>
-                3. Choisissez "Sur l'écran d'accueil" 📲
-              </Text>
-              <Text style={{ color: tokens.textSecondary, fontSize: 13, marginTop: 2 }}>
-                Faites défiler le menu puis validez "Ajouter". Lancez ensuite l'application depuis cette nouvelle icône !
-              </Text>
-            </View>
-          </Dialog.Content>
-          <Dialog.Actions>
             <Button
               mode="contained"
-              onPress={() => setPwaGuideVisible(false)}
-              buttonColor={tokens.primary}
-              textColor="#FFFFFF"
+              buttonColor={tokens.error}
+              textColor={tokens.onError}
+              onPress={handleConfirmLogout}
+              loading={loggingOut}
+              disabled={loggingOut}
+              contentStyle={styles.touchButtonContent}
+              style={styles.dialogPrimaryBtn}
             >
-              Compris !
+              {t('logout')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
-
-      {/* Snackbar Feedback - floats cleanly above the bottom navigation bar */}
-      <Snackbar
-        visible={snackbarVisible}
-        onDismiss={() => {
-          setSnackbarVisible(false);
-          setSnackbarMessage(null);
-        }}
-        duration={3500}
-        wrapperStyle={{ bottom: 88 + insets.bottom, zIndex: 99999 }}
-        style={{
-          backgroundColor: isDark ? 'rgba(30, 41, 59, 0.98)' : 'rgba(15, 23, 42, 0.96)',
-          borderRadius: 18,
-          shadowColor: '#000',
-          shadowOffset: { width: 0, height: 4 },
-          shadowOpacity: 0.3,
-          shadowRadius: 8,
-          elevation: 10,
-        }}
+          </>
+        }
       >
-        {snackbarMessage || ''}
+        <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+          {t('logoutConfirmBody')}
+        </Text>
+      </AccessibleDialog>
+
+      {/* Delete Account Dialog (RGPD Art. 17 & DFA Art. 23-24) */}
+      <AccessibleDialog
+        visible={deleteAccountVisible}
+        onDismiss={() => !deletingAccount && setDeleteAccountVisible(false)}
+        title={t('deleteAccountTitle')}
+        variant="auto"
+        actions={
+          <>
+            <Button
+              mode="text"
+              onPress={() => setDeleteAccountVisible(false)}
+              textColor={tokens.textSecondary}
+              disabled={deletingAccount}
+              contentStyle={styles.touchButtonContent}
+            >
+              {t('cancel')}
+            </Button>
+            {isSoleAdminWithOthers ? (
+              <Button
+                mode="contained"
+                buttonColor={tokens.primary}
+                textColor={tokens.onPrimary}
+                icon="account-switch-outline"
+                onPress={handleConfirmDeleteAccount}
+                contentStyle={styles.touchButtonContent}
+                style={styles.dialogPrimaryBtn}
+              >
+                {t('goToTransferAdmin')}
+              </Button>
+            ) : (
+              <Button
+                mode="contained"
+                buttonColor={tokens.error}
+                textColor={tokens.onError}
+                onPress={handleConfirmDeleteAccount}
+                loading={deletingAccount}
+                disabled={deletingAccount || !isDeleteMatch}
+                contentStyle={styles.touchButtonContent}
+                style={styles.dialogPrimaryBtn}
+              >
+                {t('deleteAccountConfirm')}
+              </Button>
+            )}
+          </>
+        }
+      >
+        {isSoleAdminWithOthers ? (
+          <Text style={[TYPOGRAPHY.body, { color: tokens.text }]}>
+            {t('deleteAccountAdminBlocked')}
+          </Text>
+        ) : (
+          <>
+            <Text style={[TYPOGRAPHY.body, { color: tokens.text, marginBottom: SPACING.lg }]}>
+              {t('deleteAccountBody')}
+            </Text>
+
+            <View style={styles.formFieldGroup}>
+              <Text style={[TYPOGRAPHY.caption, styles.fieldLabel, { color: tokens.text }]}>
+                {t('adminTypeNameToConfirm', { name: deleteConfirmTarget })}
+              </Text>
+              <TextInput
+                value={deleteConfirmInput}
+                onChangeText={(val) => {
+                  setDeleteConfirmInput(val);
+                  if (deleteConfirmError) setDeleteConfirmError(null);
+                }}
+                mode="outlined"
+                placeholder={t('adminTypeNamePlaceholder')}
+                textColor={tokens.text}
+                outlineColor={tokens.borderInput}
+                activeOutlineColor={tokens.error}
+                style={{ backgroundColor: tokens.inputBg }}
+                disabled={deletingAccount}
+                accessibilityLabel={t('adminTypeNameToConfirm', {
+                  name: deleteConfirmTarget,
+                })}
+              />
+              {deleteConfirmError ? (
+                <HelperText type="error" visible>
+                  {deleteConfirmError}
+                </HelperText>
+              ) : null}
+            </View>
+          </>
+        )}
+      </AccessibleDialog>
+
+      {/* Accessible Snackbar coordinated with bottom chrome */}
+      <Snackbar
+        visible={Boolean(snackbarMessage)}
+        onDismiss={() => setSnackbarMessage(null)}
+        duration={3500}
+        wrapperStyle={{ bottom: snackbarBottom, zIndex: 9999 }}
+        style={[
+          styles.snackbar,
+          { backgroundColor: tokens.snackbarBg, borderColor: tokens.borderSubtle },
+        ]}
+      >
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+        >
+          {snackbarMessage || ''}
+        </Text>
       </Snackbar>
     </View>
   );
@@ -1034,128 +2080,213 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingBottom: 120, // space for floating bottom bar
+    paddingTop: SPACING.sm,
   },
-  contentWrapper: {
+  contentColumn: {
     width: '100%',
-    maxWidth: 600,
     alignSelf: 'center',
-    paddingHorizontal: 16,
+    gap: SPACING.xl,
   },
-  profileHeader: {
+  sectionBlock: {
+    gap: SPACING.sm,
+  },
+  sectionTitle: {
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+    paddingHorizontal: SPACING.xs,
+  },
+  card: {
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  identityCard: {
+    padding: SPACING.xl,
+    gap: SPACING.lg,
+  },
+  identityHeaderRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 24,
-    paddingHorizontal: 20,
-    borderRadius: 28,
-    marginTop: 16,
-    borderWidth: 1.5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.1,
-    shadowRadius: 16,
+    gap: SPACING.lg,
   },
-  avatarWrapper: {
+  avatarContainer: {
     position: 'relative',
-    marginBottom: 10,
   },
-  crownBadgeFloating: {
+  crownBadge: {
     position: 'absolute',
     bottom: -2,
     right: -2,
-    backgroundColor: '#FEF3C7',
+    width: 24,
+    height: 24,
+    borderRadius: RADII.pill,
     borderWidth: 2,
-    borderColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  userName: {
-    fontWeight: '900',
-    letterSpacing: -0.3,
+  identityMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: SPACING.xs,
+  },
+  identityEmail: {
+    marginTop: 2,
   },
   rolePill: {
-    marginTop: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 6,
-    borderRadius: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: SPACING.xs,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.xs,
+    borderRadius: RADII.pill,
     borderWidth: 1,
+    marginTop: SPACING.xs,
   },
-  rolePillText: {
-    fontWeight: '800',
-    fontSize: 12,
+  editProfileBtn: {
+    borderRadius: RADII.md,
   },
-  adminControlCard: {
-    marginTop: 16,
-    padding: 16,
-    borderRadius: 24,
-    borderWidth: 1.5,
+  touchButtonContent: {
+    minHeight: SPACING.touchMin,
   },
-  superAdminPill: {
-    marginLeft: 8,
-    backgroundColor: '#FEF3C7',
-    paddingHorizontal: 7,
+  buttonLabel: {
+    fontWeight: '700',
+  },
+  listRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.md,
+    minHeight: 56,
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.md,
+  },
+  supportRowContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingRight: SPACING.md,
+  },
+  supportMainPressable: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.md,
+    minHeight: 56,
+    paddingLeft: SPACING.lg,
+    paddingVertical: SPACING.md,
+  },
+  copyIconBtn: {
+    width: SPACING.touchMin,
+    height: SPACING.touchMin,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rowIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: RADII.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  rowTextColumn: {
+    flex: 1,
+    minWidth: 0,
+  },
+  rowSubtitle: {
+    marginTop: 2,
+    fontWeight: '400',
+  },
+  inlineBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: SPACING.sm,
+  },
+  smallBadge: {
+    paddingHorizontal: SPACING.sm,
     paddingVertical: 2,
-    borderRadius: 8,
+    borderRadius: RADII.sm,
   },
-  superAdminPillText: {
-    fontSize: 10,
-    fontWeight: '900',
-    color: '#B45309',
-    letterSpacing: 0.5,
+  smallBadgeText: {
+    fontWeight: '700',
   },
-  sectionCard: {
-    marginTop: 16,
-    borderRadius: 24,
-    overflow: 'hidden',
-    borderWidth: 1.2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.08,
-    shadowRadius: 10,
-    paddingVertical: 6,
+  rowDivider: {
+    marginHorizontal: SPACING.lg,
   },
-  sectionHeaderTitle: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.8,
-    paddingHorizontal: 16,
-    paddingTop: 8,
-    paddingBottom: 6,
+  dangerDivider: {
+    height: 2,
   },
-  settingRow: {
+  controlGroup: {
+    paddingHorizontal: SPACING.lg,
+    paddingVertical: SPACING.lg,
+    gap: SPACING.sm,
+  },
+  controlLabel: {
+    marginBottom: SPACING.xs,
+  },
+  diagnosticsPanel: {
+    marginHorizontal: SPACING.md,
+    marginBottom: SPACING.md,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    paddingVertical: SPACING.sm,
+  },
+  diagnosticStatusRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 10,
-    paddingHorizontal: 16,
+    gap: SPACING.md,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.sm,
   },
-  settingTitle: {
-    fontWeight: '700',
-    fontSize: 14,
+  statusChip: {
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.xs,
+    borderRadius: RADII.pill,
   },
-  subSettingTitle: {
-    fontWeight: '700',
-    fontSize: 13,
-  },
-  settingSub: {
-    fontSize: 12,
-    marginTop: 2,
-  },
-  actionListItem: {
+  diagnosticActionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
+    gap: SPACING.md,
+    minHeight: SPACING.touchMin,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.sm,
   },
-  actionListText: {
+  diagnosticActionText: {
     flex: 1,
-    fontSize: 14,
-    fontWeight: '600',
   },
-  logoutCard: {
-    marginBottom: 24,
+  formFieldGroup: {
+    marginBottom: SPACING.md,
   },
-  dialog: {
-    borderRadius: 26,
+  fieldLabel: {
+    marginBottom: SPACING.xs,
+  },
+  inlineErrorBox: {
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    padding: SPACING.md,
+    marginTop: SPACING.xs,
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: SPACING.md,
+    minHeight: 56,
+    paddingVertical: SPACING.sm,
+  },
+  sheetDivider: {
+    marginVertical: SPACING.xs,
+  },
+  guideStep: {
+    marginBottom: SPACING.md,
+  },
+  dialogPrimaryBtn: {
+    borderRadius: RADII.md,
+  },
+  snackbar: {
+    borderRadius: RADII.md,
     borderWidth: 1,
   },
 });

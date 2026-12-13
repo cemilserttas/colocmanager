@@ -3,35 +3,49 @@ import {
   View,
   StyleSheet,
   ScrollView,
-  Platform,
   Linking,
 } from 'react-native';
 import {
   Text,
   Button,
   Snackbar,
-  ActivityIndicator,
 } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import * as Clipboard from 'expo-clipboard';
 import { useAuth } from '../../hooks/useAuth';
 import { useAuthStore } from '../../store/useAuthStore';
 import { authService } from '../../services/authService';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
-import { soundService } from '../../services/soundService';
+import { useThemeStore } from '../../store/useThemeStore';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
+import { useLanguageStore } from '../../store/useLanguageStore';
+import {
+  useWindowSizeClass,
+  useBottomChromeInset,
+} from '../../hooks/useAdaptiveLayout';
+import { feedbackService } from '../../services/feedbackService';
+import { formatDateTime } from '../../utils/dateFormat';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
+
+const SUPPORT_EMAIL = 'support@colocmanager.app';
 
 /**
  * Screen presented to users whose account status has been set to 'suspended' by a Super-Administrator.
- * Blocks application access until reactivated.
+ * Blocks application access until reactivated. 100% FR/EN localized, WCAG 2.2 AA & SafeArea compliant.
  */
 export const SuspendedAccountScreen: React.FC = () => {
   const { user, signOut, loading } = useAuth();
   const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
+  const tokens = getThemeTokens(isDark);
+  const { t, language } = useLanguageStore();
+  const { horizontalPadding, formMaxWidth } = useWindowSizeClass();
+  const { snackbarBottom } = useBottomChromeInset({ includeTabBar: false });
 
   const [refreshing, setRefreshing] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
 
   const handleRefresh = async () => {
-    soundService.playPopSound();
+    feedbackService.selection();
     setRefreshing(true);
     try {
       if (user?.uid) {
@@ -39,112 +53,144 @@ export const SuspendedAccountScreen: React.FC = () => {
         if (freshUser) {
           useAuthStore.getState().setUser(freshUser);
           if (freshUser.status !== 'suspended') {
-            soundService.playSuccessSound();
-            setSnackbarMessage('Votre compte a été réactivé ! Redirection...');
+            feedbackService.success();
+            setSnackbarMessage(t('suspendedReactivated'));
             setRefreshing(false);
             return;
           }
         }
       }
-      setSnackbarMessage("Votre compte est toujours en attente de réactivation par l'administrateur.");
-    } catch {
-      setSnackbarMessage('Impossible de vérifier le statut. Veuillez réessayer.');
+      setSnackbarMessage(t('suspendedStillPending'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language, t('suspendedCheckError')));
     } finally {
       setRefreshing(false);
     }
   };
 
   const handleContactSupport = () => {
-    soundService.playPopSound();
-    const mailUrl = `mailto:support@colocmanager.app?subject=Demande%20de%20réactivation%20compte%20${encodeURIComponent(user?.email || '')}`;
+    feedbackService.selection();
+    const mailUrl = `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(
+      `ColocManager — ${user?.email || ''}`
+    )}`;
     Linking.openURL(mailUrl).catch(() => {
-      setSnackbarMessage("Écrivez à support@colocmanager.app pour demander votre réactivation.");
+      setSnackbarMessage(t('suspendedSupportFallback'));
     });
   };
 
+  const handleCopySupportEmail = async () => {
+    feedbackService.selection();
+    try {
+      await Clipboard.setStringAsync(SUPPORT_EMAIL);
+      setSnackbarMessage(t('supportEmailCopied'));
+    } catch {
+      setSnackbarMessage(t('suspendedSupportFallback'));
+    }
+  };
+
   const handleLogout = async () => {
-    soundService.playPopSound();
+    feedbackService.selection();
     try {
       await signOut();
-    } catch {}
+    } catch (err: unknown) {
+      feedbackService.error();
+      setSnackbarMessage(sanitizeClientError(err, language, t('logoutError')));
+    }
   };
 
   const formattedDate = user?.suspendedAt
-    ? new Date(user.suspendedAt).toLocaleDateString('fr-FR', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      })
+    ? formatDateTime(user.suspendedAt, language)
     : null;
 
   return (
-    <View style={[styles.container, { backgroundColor: tokens.bg }]}>
+    <SafeAreaView
+      edges={['top', 'bottom', 'left', 'right']}
+      style={[styles.container, { backgroundColor: tokens.bg }]}
+    >
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingHorizontal: horizontalPadding },
+        ]}
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.contentWrapper}>
-          {/* Restriction Shield Badge */}
+        <View style={[styles.contentWrapper, { maxWidth: Math.min(formMaxWidth, 480) }]}>
           <View
             style={[
               styles.shieldBadge,
               {
-                backgroundColor: isDark ? 'rgba(255, 69, 58, 0.15)' : 'rgba(255, 59, 48, 0.12)',
+                backgroundColor: tokens.errorSoft,
                 borderColor: tokens.error,
               },
             ]}
+            importantForAccessibility="no-hide-descendants"
           >
-            <Text style={{ fontSize: 44 }}>🚫</Text>
+            <MaterialCommunityIcons
+              name="shield-alert-outline"
+              size={44}
+              color={tokens.error}
+            />
           </View>
 
-          <Text variant="headlineMedium" style={[styles.title, { color: tokens.text }]}>
-            Accès Restreint
+          <Text
+            accessibilityRole="header"
+            style={[TYPOGRAPHY.display, styles.title, { color: tokens.text }]}
+          >
+            {t('suspendedTitle')}
           </Text>
 
-          <Text variant="bodyMedium" style={[styles.subtitle, { color: tokens.textSecondary }]}>
-            Votre compte utilisateur a été temporairement suspendu par l'administrateur de l'application.
+          <Text style={[TYPOGRAPHY.body, styles.subtitle, { color: tokens.textSecondary }]}>
+            {t('suspendedSubtitle')}
           </Text>
 
-          {/* Reason Glass Card */}
+          {/* Solid Reason Card */}
           <View
             style={[
               styles.reasonCard,
               {
-                backgroundColor: tokens.card,
-                borderColor: tokens.border,
+                backgroundColor: tokens.surfaceCard,
+                borderColor: tokens.borderSubtle,
+                borderLeftColor: tokens.error,
               },
             ]}
           >
-            <Text variant="labelMedium" style={[styles.reasonLabel, { color: tokens.error }]}>
-              MOTIF DE LA RESTRICTION
+            <Text style={[TYPOGRAPHY.caption, styles.reasonLabel, { color: tokens.error }]}>
+              {t('suspendedReasonLabel')}
             </Text>
-            <Text variant="bodyLarge" style={[styles.reasonText, { color: tokens.text }]}>
-              "{user?.suspendedReason || 'Accès restreint pour non-respect des règles ou révision administrative.'}"
+            <Text style={[TYPOGRAPHY.body, styles.reasonText, { color: tokens.text }]}>
+              {user?.suspendedReason || t('suspendedReasonDefault')}
             </Text>
 
-            {formattedDate && (
-              <Text variant="labelSmall" style={{ color: tokens.textSecondary, marginTop: 12 }}>
-                Appliqué le {formattedDate}
+            {formattedDate ? (
+              <Text
+                style={[
+                  TYPOGRAPHY.caption,
+                  styles.dateText,
+                  { color: tokens.textSecondary },
+                ]}
+              >
+                {t('suspendedAppliedOn', { date: formattedDate })}
               </Text>
-            )}
+            ) : null}
           </View>
 
-          {/* Action Buttons */}
+          {/* Action Buttons (all >= 48dp) */}
           <View style={styles.actions}>
             <Button
               mode="contained"
               buttonColor={tokens.primary}
-              textColor="#FFFFFF"
+              textColor={tokens.onPrimary}
               icon="refresh"
               onPress={handleRefresh}
               loading={refreshing}
               disabled={refreshing}
               style={styles.actionButton}
-              labelStyle={{ fontWeight: '800' }}
+              contentStyle={styles.buttonContent}
+              labelStyle={styles.buttonLabel}
+              accessibilityLabel={t('suspendedCheckBtn')}
             >
-              Vérifier la réactivation
+              {t('suspendedCheckBtn')}
             </Button>
 
             <Button
@@ -152,10 +198,25 @@ export const SuspendedAccountScreen: React.FC = () => {
               textColor={tokens.text}
               icon="email-outline"
               onPress={handleContactSupport}
-              style={[styles.actionButton, { borderColor: tokens.border }]}
-              labelStyle={{ fontWeight: '700' }}
+              style={[styles.actionButton, { borderColor: tokens.borderInput }]}
+              contentStyle={styles.buttonContent}
+              labelStyle={styles.buttonLabel}
+              accessibilityLabel={t('contactSupport')}
             >
-              Contacter le support
+              {t('contactSupport')}
+            </Button>
+
+            <Button
+              mode="outlined"
+              textColor={tokens.primary}
+              icon="content-copy"
+              onPress={handleCopySupportEmail}
+              style={[styles.actionButton, { borderColor: tokens.borderSubtle }]}
+              contentStyle={styles.buttonContent}
+              labelStyle={styles.buttonLabel}
+              accessibilityLabel={t('copySupportEmail')}
+            >
+              {t('suspendedCopyEmailBtn')}
             </Button>
 
             <Button
@@ -164,24 +225,36 @@ export const SuspendedAccountScreen: React.FC = () => {
               icon="logout"
               onPress={handleLogout}
               loading={loading}
+              disabled={loading}
               style={styles.logoutButton}
-              labelStyle={{ fontWeight: '800' }}
+              contentStyle={styles.buttonContent}
+              labelStyle={styles.buttonLabel}
+              accessibilityLabel={t('logout')}
             >
-              Se déconnecter
+              {t('logout')}
             </Button>
           </View>
         </View>
-
-        <Snackbar
-          visible={Boolean(snackbarMessage)}
-          onDismiss={() => setSnackbarMessage(null)}
-          duration={4000}
-          style={{ backgroundColor: tokens.card, borderColor: tokens.border, borderWidth: 1 }}
-        >
-          <Text style={{ color: tokens.text }}>{snackbarMessage}</Text>
-        </Snackbar>
       </ScrollView>
-    </View>
+
+      <Snackbar
+        visible={Boolean(snackbarMessage)}
+        onDismiss={() => setSnackbarMessage(null)}
+        duration={4000}
+        wrapperStyle={{ bottom: snackbarBottom, zIndex: 9999 }}
+        style={[
+          styles.snackbar,
+          { backgroundColor: tokens.snackbarBg, borderColor: tokens.borderSubtle },
+        ]}
+      >
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+        >
+          {snackbarMessage || ''}
+        </Text>
+      </Snackbar>
+    </SafeAreaView>
   );
 };
 
@@ -193,73 +266,69 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 40,
+    paddingVertical: SPACING.xxl,
   },
   contentWrapper: {
     width: '100%',
-    maxWidth: 440,
     alignItems: 'center',
   },
   shieldBadge: {
-    width: 90,
-    height: 90,
-    borderRadius: 45,
+    width: 88,
+    height: 88,
+    borderRadius: RADII.pill,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 20,
+    marginBottom: SPACING.xl,
     borderWidth: 2,
-    shadowColor: '#FF453A',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.3,
-    shadowRadius: 16,
-    elevation: 4,
   },
   title: {
-    fontWeight: '900',
     textAlign: 'center',
-    letterSpacing: -0.5,
   },
   subtitle: {
     textAlign: 'center',
-    marginTop: 8,
-    lineHeight: 22,
-    paddingHorizontal: 12,
+    marginTop: SPACING.sm,
+    paddingHorizontal: SPACING.sm,
   },
   reasonCard: {
     width: '100%',
-    padding: 22,
-    borderRadius: 24,
-    borderWidth: 1.5,
-    marginTop: 24,
-    marginBottom: 24,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.1,
-    shadowRadius: 18,
-    elevation: 3,
+    padding: SPACING.xl,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    borderLeftWidth: 4,
+    marginTop: SPACING.xxl,
+    marginBottom: SPACING.xxl,
   },
   reasonLabel: {
-    fontWeight: '800',
-    letterSpacing: 1,
-    marginBottom: 6,
-    fontSize: 11,
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+    marginBottom: SPACING.sm,
   },
   reasonText: {
     fontWeight: '600',
-    fontStyle: 'italic',
-    lineHeight: 24,
+  },
+  dateText: {
+    marginTop: SPACING.md,
+    fontWeight: '400',
   },
   actions: {
     width: '100%',
-    gap: 12,
+    gap: SPACING.md,
   },
   actionButton: {
-    borderRadius: 20,
-    paddingVertical: 4,
+    borderRadius: RADII.md,
+  },
+  buttonContent: {
+    minHeight: SPACING.touchMin,
+  },
+  buttonLabel: {
+    fontWeight: '700',
   },
   logoutButton: {
-    marginTop: 8,
+    marginTop: SPACING.xs,
+  },
+  snackbar: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
   },
 });
 

@@ -1,603 +1,1108 @@
-import React, { useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
-  View,
-  StyleSheet,
   FlatList,
-  Alert,
-  TouchableOpacity,
+  Platform,
+  Pressable,
+  Share,
+  StyleSheet,
+  View,
 } from 'react-native';
-import {
-  Text,
-  Button,
-  Avatar,
-  Dialog,
-  Portal,
-  Snackbar,
-  ActivityIndicator,
-  Divider,
-} from 'react-native-paper';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Avatar, Button, Snackbar, Text } from 'react-native-paper';
+import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../../hooks/useAuth';
 import { useGroup } from '../../hooks/useGroup';
-import { useThemeStore, getLiquidGlassTokens } from '../../store/useThemeStore';
+import { useBottomChromeInset, useWindowSizeClass } from '../../hooks/useAdaptiveLayout';
+import { useThemeStore } from '../../store/useThemeStore';
 import { useLanguageStore } from '../../store/useLanguageStore';
-import { soundService } from '../../services/soundService';
-import { GroupMember } from '../../types';
+import { getThemeTokens, RADII, SPACING, TYPOGRAPHY } from '../../theme/tokens';
+import { feedbackService } from '../../services/feedbackService';
+import { normalizeInviteCode } from '../../services/groupService';
+import { sanitizeClientError } from '../../utils/errorSanitizer';
+import { SubScreenHeader } from '../../components/common/AppHeader';
+import { AccessibleDialog } from '../../components/common/AccessibleDialog';
+import { CardListSkeleton } from '../../components/common/CardListSkeleton';
+import type { GroupMember } from '../../types';
+import type { ManageMembersScreenProps } from '../../navigation/types';
 
-interface ManageMembersScreenProps {
-  navigation: {
-    goBack: () => void;
-  };
+type ActiveDialogMode =
+  | 'none'
+  | 'memberActions'
+  | 'confirmTransfer'
+  | 'confirmRemove'
+  | 'confirmRegenerate';
+
+const INVITE_BASE_URL = 'https://colocmanager.vercel.app/join?code=';
+
+async function copyTextResilient(text: string): Promise<void> {
+  try {
+    await Clipboard.setStringAsync(text);
+    return;
+  } catch (clipErr) {
+    if (
+      Platform.OS === 'web' &&
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    throw clipErr;
+  }
 }
 
 /**
- * Screen allowing administrators to manage roommates,
- * transfer administrator role to another member, and share invite codes.
+ * Roommates & Invite Sharing Management Screen
+ *
+ * - Unified <SubScreenHeader> using safeGoBack -> ProfileHome fallback
+ * - UX-26: Chunked XXX-XXXX code, 1-tap Native/Web Share with direct join URL, Copy Code, Copy Link
+ * - UX-33: Permissions aligned cleanly across banner & invite card; non-cramped virtualized FlatList
+ * - UX-19: Single 48x48 `•••` menu per member opening <AccessibleDialog> Bottom Sheet (zero danger traps)
+ * - WCAG 2.2 AA & APCA: solid surfaceCard, >= 10:1 adminGoldBg/adminGoldText badges, sanitized errors
  */
 export const ManageMembersScreen: React.FC<ManageMembersScreenProps> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
   const { isDark } = useThemeStore();
-  const tokens = getLiquidGlassTokens(isDark);
-  const { t } = useLanguageStore();
+  const tokens = getThemeTokens(isDark);
+  const { language, t } = useLanguageStore();
+  const { formMaxWidth, horizontalPadding, isCompact } = useWindowSizeClass();
+  const bottomChrome = useBottomChromeInset({ includeTabBar: false });
 
   const { user } = useAuth();
-  const { group, members, removeMember, transferAdmin, regenerateInviteCode, loading, error: groupError } = useGroup();
+  const {
+    group,
+    members,
+    removeMember,
+    transferAdmin,
+    regenerateInviteCode,
+    clearError: clearGroupError,
+    loading,
+    error: groupError,
+  } = useGroup();
 
-  const [memberToRemove, setMemberToRemove] = useState<GroupMember | null>(null);
-  const [memberToPromote, setMemberToPromote] = useState<GroupMember | null>(null);
-  const [removeDialogVisible, setRemoveDialogVisible] = useState(false);
-  const [transferDialogVisible, setTransferDialogVisible] = useState(false);
-  const [regenerateDialogVisible, setRegenerateDialogVisible] = useState(false);
-  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
-  const [snackbarVisible, setSnackbarVisible] = useState(false);
+  const [selectedMember, setSelectedMember] = useState<GroupMember | null>(null);
+  const [activeDialog, setActiveDialog] = useState<ActiveDialogMode>('none');
   const [actionLoading, setActionLoading] = useState(false);
 
-  const isAdmin =
-    Boolean(user?.uid) &&
-    (group?.adminUid === user?.uid ||
-      members.some((m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'));
+  const [snackbarMessage, setSnackbarMessage] = useState<string | null>(null);
+  const [snackbarVisible, setSnackbarVisible] = useState(false);
 
-  const handleCopyInviteCode = async () => {
-    if (!group?.inviteCode) return;
-    soundService.playPopSound();
+  const isAdmin = useMemo(
+    () =>
+      Boolean(user?.uid) &&
+      (group?.adminUid === user?.uid ||
+        members.some(
+          (m) => (m.userId === user?.uid || m.id === user?.uid) && m.role === 'admin'
+        )),
+    [user?.uid, group?.adminUid, members]
+  );
+
+  const formattedInviteCode = useMemo(() => {
+    if (!group?.inviteCode) return '';
+    return normalizeInviteCode(group.inviteCode) || group.inviteCode;
+  }, [group?.inviteCode]);
+
+  const inviteUrl = useMemo(() => {
+    if (!formattedInviteCode) return '';
+    return `${INVITE_BASE_URL}${encodeURIComponent(formattedInviteCode)}`;
+  }, [formattedInviteCode]);
+
+  const showToast = useCallback((message: string) => {
+    setSnackbarMessage(message);
+    setSnackbarVisible(true);
+  }, []);
+
+  const closeDialog = useCallback(() => {
+    if (actionLoading) return;
+    setActiveDialog('none');
+    setSelectedMember(null);
+  }, [actionLoading]);
+
+  const handleCopyInviteCode = useCallback(async () => {
+    if (!formattedInviteCode) return;
     try {
-      await Clipboard.setStringAsync(group.inviteCode);
-      setSnackbarMessage(t('codeCopied'));
-      setSnackbarVisible(true);
-    } catch {
-      Alert.alert(t('inviteCodeTitle'), group.inviteCode);
+      await copyTextResilient(formattedInviteCode);
+      feedbackService.success();
+      showToast(t('codeCopied'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      showToast(sanitizeClientError(err, language, t('authErrGeneric')));
     }
-  };
+  }, [formattedInviteCode, language, showToast, t]);
 
-  const handleConfirmTransferAdmin = async () => {
-    if (!memberToPromote || !group?.id) return;
-    const targetUid = memberToPromote.userId || memberToPromote.id;
-    setTransferDialogVisible(false);
+  const handleCopyInviteLink = useCallback(async () => {
+    if (!inviteUrl) return;
+    try {
+      await copyTextResilient(inviteUrl);
+      feedbackService.success();
+      showToast(t('linkCopied'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      showToast(sanitizeClientError(err, language, t('authErrGeneric')));
+    }
+  }, [inviteUrl, language, showToast, t]);
+
+  const handleShareInvite = useCallback(async () => {
+    if (!formattedInviteCode || !inviteUrl) return;
+
+    const shareTitle = group?.name || 'ColocManager';
+    const shareText = t('shareInviteMessage', {
+      name: shareTitle,
+      code: formattedInviteCode,
+      url: inviteUrl,
+    });
+
+    if (Platform.OS === 'web') {
+      const webNavigator = typeof navigator !== 'undefined' ? navigator : undefined;
+      if (webNavigator && typeof webNavigator.share === 'function') {
+        try {
+          await webNavigator.share({
+            title: shareTitle,
+            text: shareText,
+            url: inviteUrl,
+          });
+          feedbackService.success();
+          return;
+        } catch (err: unknown) {
+          // User cancelled native share sheet: exit quietly without error toast
+          if (err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError') {
+            return;
+          }
+          // Fall through to clipboard fallback when Web Share is blocked/unsupported
+        }
+      }
+
+      // Clean fallback on desktop browsers without Web Share API
+      await handleCopyInviteLink();
+      return;
+    }
+
+    try {
+      const result = await Share.share({
+        title: shareTitle,
+        message: shareText,
+        url: inviteUrl,
+      });
+      if (result.action === Share.sharedAction) {
+        feedbackService.success();
+      }
+    } catch (err: unknown) {
+      feedbackService.error();
+      showToast(sanitizeClientError(err, language, t('authErrGeneric')));
+    }
+  }, [formattedInviteCode, group?.name, handleCopyInviteLink, inviteUrl, language, showToast, t]);
+
+  const handleConfirmTransferAdmin = useCallback(async () => {
+    const groupId = group?.id || group?.groupId;
+    if (!selectedMember || !groupId) return;
+
+    const targetUid = selectedMember.userId || selectedMember.id;
+    const targetName = selectedMember.displayName || t('roommate');
+
     setActionLoading(true);
     try {
-      await transferAdmin(group.id, targetUid);
-      soundService.playSuccessSound();
-      setSnackbarMessage(
-        t('transferAdminSuccess', { name: memberToPromote.displayName || 'Le colocataire' })
-      );
-      setSnackbarVisible(true);
-      setMemberToPromote(null);
+      await transferAdmin(groupId, targetUid);
+      feedbackService.success();
+      setActiveDialog('none');
+      setSelectedMember(null);
+      showToast(t('transferAdminSuccess', { name: targetName }));
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Erreur lors du transfert des droits.';
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
+      feedbackService.error();
+      setActiveDialog('none');
+      showToast(sanitizeClientError(err, language, t('transferAdminError')));
     } finally {
       setActionLoading(false);
     }
-  };
+  }, [group?.groupId, group?.id, language, selectedMember, showToast, t, transferAdmin]);
 
-  const handleConfirmRegenerateCode = async () => {
-    setRegenerateDialogVisible(false);
-    setActionLoading(true);
-    try {
-      await regenerateInviteCode();
-      soundService.playSuccessSound();
-      setSnackbarMessage(t('codeRegenerated'));
-      setSnackbarVisible(true);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Erreur lors du renouvellement du code.';
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
-    } finally {
-      setActionLoading(false);
-    }
-  };
+  const handleConfirmRemoveMember = useCallback(async () => {
+    if (!selectedMember) return;
 
-  const handleConfirmRemoveMember = async () => {
-    if (!memberToRemove) return;
-    const targetId = memberToRemove.userId || memberToRemove.id;
-    setRemoveDialogVisible(false);
+    const targetId = selectedMember.userId || selectedMember.id;
+    const targetName = selectedMember.displayName || t('roommate');
+
     setActionLoading(true);
     try {
       await removeMember(targetId);
-      soundService.playPopSound();
-      setSnackbarMessage(`${memberToRemove.displayName || 'Le membre'} a été retiré.`);
-      setSnackbarVisible(true);
-      setMemberToRemove(null);
+      feedbackService.success();
+      setActiveDialog('none');
+      setSelectedMember(null);
+      showToast(t('memberRemovedSuccess', { name: targetName }));
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Erreur lors de la suppression du membre.';
-      setSnackbarMessage(message);
-      setSnackbarVisible(true);
+      feedbackService.error();
+      setActiveDialog('none');
+      showToast(sanitizeClientError(err, language, t('memberRemoveError')));
     } finally {
       setActionLoading(false);
     }
-  };
+  }, [language, removeMember, selectedMember, showToast, t]);
 
-  const renderMemberItem = ({ item }: { item: GroupMember }) => {
-    const isMemberAdmin = item.role === 'admin' || item.userId === group?.adminUid;
-    const isSelf = item.userId === user?.uid || item.id === user?.uid;
-    const initial = (item.displayName || item.email || '?').charAt(0).toUpperCase();
+  const handleConfirmRegenerateCode = useCallback(async () => {
+    setActionLoading(true);
+    try {
+      await regenerateInviteCode();
+      feedbackService.success();
+      setActiveDialog('none');
+      showToast(t('codeRegenerated'));
+    } catch (err: unknown) {
+      feedbackService.error();
+      setActiveDialog('none');
+      showToast(sanitizeClientError(err, language, t('regenerateCodeError')));
+    } finally {
+      setActionLoading(false);
+    }
+  }, [language, regenerateInviteCode, showToast, t]);
 
-    return (
+  const openMemberActions = useCallback((member: GroupMember) => {
+    feedbackService.selection();
+    setSelectedMember(member);
+    setActiveDialog('memberActions');
+  }, []);
+
+  const memberCountLabel =
+    members.length === 1
+      ? t('roommatesInGroupOne')
+      : t('roommatesInGroupMany', { count: members.length });
+
+  const renderMemberItem = useCallback(
+    ({ item }: { item: GroupMember }) => {
+      const isMemberAdmin = item.role === 'admin' || item.userId === group?.adminUid;
+      const isSelf = item.userId === user?.uid || item.id === user?.uid;
+      const memberDisplayName = item.displayName || t('roommate');
+      const initial = (item.displayName || item.email || '?').charAt(0).toUpperCase();
+      const canManageMember = isAdmin && !isMemberAdmin && !isSelf;
+
+      return (
+        <View
+          style={[
+            styles.memberCard,
+            {
+              backgroundColor: tokens.surfaceCard,
+              borderColor: isMemberAdmin ? tokens.adminGold : tokens.borderSubtle,
+            },
+          ]}
+        >
+          <View style={styles.memberLeft}>
+            <Avatar.Text
+              size={44}
+              label={initial}
+              color={isMemberAdmin ? tokens.adminGoldText : tokens.onPrimary}
+              style={{
+                backgroundColor: isMemberAdmin ? tokens.adminGoldBg : tokens.primary,
+              }}
+            />
+            <View style={styles.memberInfo}>
+              <View style={styles.nameRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[TYPOGRAPHY.subtitle, styles.memberName, { color: tokens.text }]}
+                >
+                  {memberDisplayName}
+                </Text>
+                {isSelf && (
+                  <View
+                    style={[
+                      styles.selfPill,
+                      { backgroundColor: tokens.primarySoft },
+                    ]}
+                  >
+                    <Text style={[TYPOGRAPHY.caption, { color: tokens.primary }]}>
+                      {t('you')}
+                    </Text>
+                  </View>
+                )}
+              </View>
+              <Text
+                numberOfLines={1}
+                style={[TYPOGRAPHY.body, styles.memberEmail, { color: tokens.textSecondary }]}
+              >
+                {item.email || t('noEmail')}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.memberRight}>
+            {isMemberAdmin ? (
+              <View
+                style={[
+                  styles.adminBadge,
+                  { backgroundColor: tokens.adminGoldBg },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name="crown"
+                  size={15}
+                  color={tokens.adminGoldText}
+                  importantForAccessibility="no"
+                />
+                <Text style={[TYPOGRAPHY.caption, { color: tokens.adminGoldText }]}>
+                  {t('adminPillLabel')}
+                </Text>
+              </View>
+            ) : canManageMember ? (
+              <Pressable
+                onPress={() => openMemberActions(item)}
+                disabled={actionLoading}
+                accessibilityRole="button"
+                accessibilityLabel={t('memberActions', { name: memberDisplayName })}
+                accessibilityState={{ disabled: actionLoading }}
+                hitSlop={4}
+                style={({ pressed }) => [
+                  styles.moreButton,
+                  {
+                    backgroundColor: pressed ? tokens.borderSubtle : 'transparent',
+                    borderColor: tokens.borderSubtle,
+                  },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name="dots-horizontal"
+                  size={24}
+                  color={tokens.text}
+                />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      );
+    },
+    [
+      actionLoading,
+      group?.adminUid,
+      isAdmin,
+      openMemberActions,
+      t,
+      tokens.adminGold,
+      tokens.adminGoldBg,
+      tokens.adminGoldText,
+      tokens.borderSubtle,
+      tokens.onPrimary,
+      tokens.primary,
+      tokens.primarySoft,
+      tokens.surfaceCard,
+      tokens.text,
+      tokens.textSecondary,
+      user?.uid,
+    ]
+  );
+
+  const listHeader = (
+    <View style={styles.listHeaderWrapper}>
+      {/* Role Permissions Info Banner (aligned with actual group permissions — UX-33) */}
       <View
         style={[
-          styles.memberCard,
+          styles.infoBanner,
           {
-            backgroundColor: tokens.card,
-            borderColor: isMemberAdmin ? tokens.adminGold : tokens.border,
+            backgroundColor: isAdmin ? tokens.adminGoldBg : tokens.surfaceCard,
+            borderColor: isAdmin ? tokens.adminGold : tokens.borderSubtle,
           },
         ]}
       >
-        <View style={styles.memberLeft}>
-          <Avatar.Text
-            size={44}
-            label={initial}
-            color={isMemberAdmin ? '#451A03' : '#FFFFFF'}
-            style={{
-              backgroundColor: isMemberAdmin ? tokens.adminGold : tokens.primary,
-            }}
-          />
-          <View style={styles.memberInfo}>
-            <View style={styles.nameRow}>
-              <Text variant="titleMedium" style={[styles.memberName, { color: tokens.text }]}>
-                {item.displayName || 'Colocataire'}
-              </Text>
-              {isSelf && (
-                <Text variant="bodySmall" style={[styles.selfBadge, { color: tokens.primary }]}>
-                  ({t('you') || 'Vous'})
-                </Text>
-              )}
-            </View>
-            <Text variant="bodySmall" style={{ color: tokens.textSecondary }}>
-              {item.email || t('noEmail') || 'Email non renseigné'}
+        <MaterialCommunityIcons
+          name={isAdmin ? 'crown-outline' : 'information-outline'}
+          size={20}
+          color={isAdmin ? tokens.adminGoldText : tokens.primary}
+          importantForAccessibility="no"
+          style={styles.bannerIcon}
+        />
+        <Text
+          style={[
+            TYPOGRAPHY.body,
+            styles.bannerText,
+            { color: isAdmin ? tokens.adminGoldText : tokens.textSecondary },
+          ]}
+        >
+          {isAdmin ? t('adminRoleInfoBanner') : t('memberRoleInfoBanner')}
+        </Text>
+      </View>
+
+      {/* Invite & Share Solid Card (UX-26) */}
+      <View
+        style={[
+          styles.inviteCard,
+          {
+            backgroundColor: tokens.surfaceCard,
+            borderColor: tokens.borderSubtle,
+          },
+        ]}
+      >
+        <View style={styles.inviteHeader}>
+          <View
+            style={[styles.inviteIconBox, { backgroundColor: tokens.primarySoft }]}
+            importantForAccessibility="no-hide-descendants"
+          >
+            <MaterialCommunityIcons
+              name="account-multiple-plus-outline"
+              size={22}
+              color={tokens.primary}
+            />
+          </View>
+          <View style={styles.inviteTitleBlock}>
+            <Text style={[TYPOGRAPHY.title, { color: tokens.text }]}>
+              {t('inviteCodeTitle')}
+            </Text>
+            <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary }]}>
+              {t('inviteCodeSub')}
             </Text>
           </View>
         </View>
 
-        <View style={styles.memberRight}>
-          {isMemberAdmin ? (
-            <View style={styles.adminBadge}>
-              <Text style={{ fontSize: 13, marginRight: 4 }}>👑</Text>
-              <Text variant="labelSmall" style={styles.adminText}>
-                Admin
-              </Text>
-            </View>
-          ) : (
-            isAdmin && (
-              <View style={styles.adminActionsRow}>
-                {/* Transfer Admin Button */}
-                <TouchableOpacity
-                  activeOpacity={0.7}
-                  onPress={() => {
-                    soundService.playPopSound();
-                    setMemberToPromote(item);
-                    setTransferDialogVisible(true);
-                  }}
-                  style={[styles.actionPillBtn, { borderColor: tokens.adminGold }]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#B45309' }}>
-                    {t('transferAdminBtn')}
-                  </Text>
-                </TouchableOpacity>
-
-                {/* Remove Member Button */}
-                <TouchableOpacity
-                  activeOpacity={0.7}
-                  onPress={() => {
-                    soundService.playPopSound();
-                    setMemberToRemove(item);
-                    setRemoveDialogVisible(true);
-                  }}
-                  style={[styles.actionPillBtn, { borderColor: tokens.error, marginLeft: 6 }]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: tokens.error }}>
-                    ✕
-                  </Text>
-                </TouchableOpacity>
-              </View>
-            )
-          )}
-        </View>
-      </View>
-    );
-  };
-
-  return (
-    <View style={[styles.container, { backgroundColor: tokens.bg }]}>
-      <View style={styles.contentWrapper}>
-        {/* Header Bar */}
+        {/* Chunked XXX-XXXX Code Display */}
         <View
           style={[
-            styles.header,
+            styles.codeDisplayBox,
             {
-              backgroundColor: tokens.surface,
-              borderColor: tokens.border,
-              paddingTop: Math.max(insets.top, 12),
+              backgroundColor: tokens.inputBg,
+              borderColor: tokens.borderInput,
             },
           ]}
         >
+          <Text
+            selectable
+            accessibilityLabel={`${t('inviteCodeTitle')}: ${formattedInviteCode}`}
+            style={[TYPOGRAPHY.display, styles.inviteCodeText, { color: tokens.primary }]}
+          >
+            {formattedInviteCode || '--- ----'}
+          </Text>
+        </View>
+
+        {/* Primary 1-Tap Native / Web Share CTA */}
+        <Button
+          mode="contained"
+          icon="share-variant-outline"
+          buttonColor={tokens.primary}
+          textColor={tokens.onPrimary}
+          onPress={handleShareInvite}
+          disabled={!formattedInviteCode || actionLoading}
+          style={styles.primaryShareButton}
+          contentStyle={styles.touchButtonContent}
+          labelStyle={[TYPOGRAPHY.subtitle, styles.boldButtonLabel]}
+          accessibilityLabel={t('shareInvite')}
+        >
+          {t('shareInvite')}
+        </Button>
+
+        {/* Copy Code & Copy Direct Invite Link Row (wraps cleanly on narrow/200% zoom) */}
+        <View style={styles.copyActionsRow}>
+          <Button
+            mode="outlined"
+            icon="content-copy"
+            textColor={tokens.text}
+            onPress={handleCopyInviteCode}
+            disabled={!formattedInviteCode || actionLoading}
+            style={[styles.secondaryActionButton, { borderColor: tokens.borderInput }]}
+            contentStyle={styles.touchButtonContent}
+            labelStyle={TYPOGRAPHY.caption}
+            accessibilityLabel={t('copyCode')}
+          >
+            {t('copyCode')}
+          </Button>
+
+          <Button
+            mode="outlined"
+            icon="link-variant"
+            textColor={tokens.text}
+            onPress={handleCopyInviteLink}
+            disabled={!inviteUrl || actionLoading}
+            style={[styles.secondaryActionButton, { borderColor: tokens.borderInput }]}
+            contentStyle={styles.touchButtonContent}
+            labelStyle={TYPOGRAPHY.caption}
+            accessibilityLabel={t('copyLink')}
+          >
+            {t('copyLink')}
+          </Button>
+        </View>
+
+        {/* Admin-Only Regenerate Invite Code */}
+        {isAdmin && (
           <Button
             mode="text"
-            onPress={() => navigation.goBack()}
-            style={{ margin: 0 }}
+            icon="refresh"
             textColor={tokens.primary}
-            labelStyle={{ fontSize: 16 }}
+            onPress={() => {
+              feedbackService.selection();
+              setActiveDialog('confirmRegenerate');
+            }}
+            loading={actionLoading && activeDialog === 'confirmRegenerate'}
+            disabled={actionLoading}
+            style={styles.regenerateButton}
+            contentStyle={styles.touchButtonContent}
+            labelStyle={TYPOGRAPHY.caption}
+            accessibilityLabel={t('regenerateCode')}
           >
-            ← {t('back')}
+            {t('regenerateCode')}
           </Button>
-          <Text variant="titleMedium" style={[styles.headerTitle, { color: tokens.text }]}>
-            {t('membersTitle')}
-          </Text>
-          <View style={{ width: 60 }} />
-        </View>
-
-        {/* Admin Info Banner */}
-        {isAdmin ? (
-          <View style={[styles.infoBanner, { backgroundColor: 'rgba(255, 214, 10, 0.12)', borderColor: tokens.adminGold }]}>
-            <Text variant="bodySmall" style={{ color: isDark ? '#FDE68A' : '#92400E', lineHeight: 18 }}>
-              👑 Vous êtes l'Administrateur. Vous pouvez inviter des colocataires, ajuster les rôles ou céder la place d'administrateur à un autre membre.
-            </Text>
-          </View>
-        ) : (
-          <View style={[styles.infoBanner, { backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : '#F1F5F9', borderColor: tokens.border }]}>
-            <Text variant="bodySmall" style={{ color: tokens.textSecondary, lineHeight: 18 }}>
-              ℹ️ Seul l'administrateur peut inviter, exclure ou modifier les rôles de la colocation.
-            </Text>
-          </View>
         )}
-
-        {/* Member Count Header */}
-        <View style={styles.listHeader}>
-          <Text style={[styles.listSubtitle, { color: tokens.textSecondary }]}>
-            {members.length} {t('registeredMembers')}
-          </Text>
-        </View>
-
-        {/* Member FlatList */}
-        <FlatList
-          data={members}
-          keyExtractor={(item) => item.id || item.userId}
-          renderItem={renderMemberItem}
-          contentContainerStyle={styles.listContent}
-          ItemSeparatorComponent={() => <View style={{ height: 10 }} />}
-          showsVerticalScrollIndicator={false}
-          ListEmptyComponent={
-            loading ? (
-              <ActivityIndicator style={{ marginTop: 32 }} size="large" color={tokens.primary} />
-            ) : (
-              <Text style={{ textAlign: 'center', marginTop: 32, color: tokens.textSecondary }}>
-                Aucun membre trouvé.
-              </Text>
-            )
-          }
-        />
-
-        <Divider style={{ backgroundColor: tokens.border }} />
-
-        {/* Invite Code Liquid Section */}
-        <View
-          style={[
-            styles.inviteSection,
-            {
-              backgroundColor: tokens.surface,
-              borderColor: tokens.border,
-              paddingBottom: 24 + insets.bottom,
-            },
-          ]}
-        >
-          <Text variant="titleSmall" style={{ fontWeight: '800', color: tokens.text }}>
-            {t('inviteCodeTitle')}
-          </Text>
-          <Text variant="bodySmall" style={{ color: tokens.textSecondary, marginBottom: 12 }}>
-            {t('inviteCodeSub')}
-          </Text>
-
-          <View
-            style={[
-              styles.codeContainer,
-              {
-                backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.03)',
-                borderColor: tokens.border,
-              },
-            ]}
-          >
-            <Text variant="headlineMedium" style={[styles.inviteCode, { color: tokens.primary }]}>
-              {group?.inviteCode || '------'}
-            </Text>
-            <Button
-              mode="contained"
-              buttonColor={tokens.primary}
-              textColor="#FFFFFF"
-              compact
-              onPress={handleCopyInviteCode}
-              style={{ borderRadius: 16 }}
-              labelStyle={{ fontSize: 13, fontWeight: '800' }}
-            >
-              {t('copyCode')}
-            </Button>
-          </View>
-
-          {isAdmin && (
-            <Button
-              mode="outlined"
-              onPress={() => setRegenerateDialogVisible(true)}
-              loading={actionLoading}
-              disabled={actionLoading}
-              textColor={tokens.primary}
-              style={{ borderColor: tokens.border, borderRadius: 16 }}
-              labelStyle={{ fontSize: 13, fontWeight: '700' }}
-            >
-              {t('regenerateCode')}
-            </Button>
-          )}
-        </View>
       </View>
 
-      {/* Transfer Admin Dialog */}
-      <Portal>
-        <Dialog
-          visible={transferDialogVisible}
-          onDismiss={() => setTransferDialogVisible(false)}
-          style={[styles.dialog, { backgroundColor: isDark ? '#141624' : '#FFFFFF', borderColor: tokens.border }]}
+      {/* Section Header for Virtualized Member List */}
+      <View style={styles.sectionHeaderRow}>
+        <Text
+          accessibilityRole="header"
+          style={[TYPOGRAPHY.caption, styles.sectionTitle, { color: tokens.textSecondary }]}
         >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800' }}>
-            {t('transferAdminTitle')}
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary, lineHeight: 22 }}>
-              {t('transferAdminMsg', { name: memberToPromote?.displayName || 'ce colocataire' })}
-            </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setTransferDialogVisible(false)} textColor={tokens.textSecondary}>
-              Annuler
+          {memberCountLabel}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const selectedMemberName = selectedMember?.displayName || t('roommate');
+
+  const activeSnackbarText =
+    snackbarMessage ||
+    (groupError ? sanitizeClientError(groupError, language, t('authErrGeneric')) : '');
+
+  const isSnackbarOpen = snackbarVisible || Boolean(groupError);
+
+  const dialogTitle = (() => {
+    switch (activeDialog) {
+      case 'memberActions':
+        return selectedMemberName;
+      case 'confirmTransfer':
+        return t('transferAdminTitle');
+      case 'confirmRemove':
+        return t('removeMemberTitle');
+      case 'confirmRegenerate':
+        return t('regenerateCodeTitle');
+      default:
+        return undefined;
+    }
+  })();
+
+  const dialogSubtitle =
+    activeDialog === 'memberActions'
+      ? selectedMember?.email || t('noEmail')
+      : undefined;
+
+  const dialogActions = (() => {
+    switch (activeDialog) {
+      case 'memberActions':
+        return (
+          <Button
+            mode="text"
+            onPress={closeDialog}
+            textColor={tokens.textSecondary}
+            contentStyle={styles.touchButtonContent}
+            labelStyle={TYPOGRAPHY.subtitle}
+          >
+            {t('cancel')}
+          </Button>
+        );
+
+      case 'confirmTransfer':
+        return (
+          <>
+            <Button
+              mode="text"
+              onPress={closeDialog}
+              disabled={actionLoading}
+              textColor={tokens.textSecondary}
+              contentStyle={styles.touchButtonContent}
+              labelStyle={TYPOGRAPHY.subtitle}
+            >
+              {t('cancel')}
             </Button>
             <Button
               mode="contained"
-              buttonColor={tokens.adminGold}
-              textColor="#543B00"
+              buttonColor={tokens.adminGoldBg}
+              textColor={tokens.adminGoldText}
               onPress={handleConfirmTransferAdmin}
               loading={actionLoading}
-              labelStyle={{ fontWeight: '800' }}
+              disabled={actionLoading}
+              style={styles.dialogButton}
+              contentStyle={styles.touchButtonContent}
+              labelStyle={[TYPOGRAPHY.subtitle, styles.boldButtonLabel]}
             >
-              Transférer l'admin
+              {t('transferAdminConfirmBtn')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
+          </>
+        );
 
-        {/* Remove Member Dialog */}
-        <Dialog
-          visible={removeDialogVisible}
-          onDismiss={() => setRemoveDialogVisible(false)}
-          style={[styles.dialog, { backgroundColor: isDark ? '#141624' : '#FFFFFF', borderColor: tokens.border }]}
-        >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800' }}>
-            Retirer le colocataire
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary, lineHeight: 22 }}>
-              {t('removeMemberConfirm', { name: memberToRemove?.displayName || 'ce membre' })}
-            </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setRemoveDialogVisible(false)} textColor={tokens.textSecondary}>
-              Annuler
+      case 'confirmRemove':
+        return (
+          <>
+            <Button
+              mode="text"
+              onPress={closeDialog}
+              disabled={actionLoading}
+              textColor={tokens.textSecondary}
+              contentStyle={styles.touchButtonContent}
+              labelStyle={TYPOGRAPHY.subtitle}
+            >
+              {t('cancel')}
             </Button>
             <Button
-              textColor={tokens.error}
+              mode="contained"
+              buttonColor={tokens.error}
+              textColor={tokens.onError}
               onPress={handleConfirmRemoveMember}
               loading={actionLoading}
+              disabled={actionLoading}
+              style={styles.dialogButton}
+              contentStyle={styles.touchButtonContent}
+              labelStyle={[TYPOGRAPHY.subtitle, styles.boldButtonLabel]}
             >
-              Retirer
+              {t('removeMember')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
+          </>
+        );
 
-        {/* Regenerate Code Dialog */}
-        <Dialog
-          visible={regenerateDialogVisible}
-          onDismiss={() => setRegenerateDialogVisible(false)}
-          style={[styles.dialog, { backgroundColor: isDark ? '#141624' : '#FFFFFF', borderColor: tokens.border }]}
-        >
-          <Dialog.Title style={{ color: tokens.text, fontWeight: '800' }}>
-            Renouveler le code d'accès
-          </Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodyMedium" style={{ color: tokens.textSecondary, lineHeight: 22 }}>
-              L'ancien code d'invitation ne sera plus valide. Les futurs colocataires devront utiliser le nouveau code.
-            </Text>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setRegenerateDialogVisible(false)} textColor={tokens.textSecondary}>
-              Annuler
+      case 'confirmRegenerate':
+        return (
+          <>
+            <Button
+              mode="text"
+              onPress={closeDialog}
+              disabled={actionLoading}
+              textColor={tokens.textSecondary}
+              contentStyle={styles.touchButtonContent}
+              labelStyle={TYPOGRAPHY.subtitle}
+            >
+              {t('cancel')}
             </Button>
             <Button
               mode="contained"
               buttonColor={tokens.primary}
+              textColor={tokens.onPrimary}
               onPress={handleConfirmRegenerateCode}
               loading={actionLoading}
+              disabled={actionLoading}
+              style={styles.dialogButton}
+              contentStyle={styles.touchButtonContent}
+              labelStyle={[TYPOGRAPHY.subtitle, styles.boldButtonLabel]}
             >
-              Régénérer
+              {t('regenerateCodeBtn')}
             </Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
+          </>
+        );
 
-      {/* Snackbar Feedback */}
+      default:
+        return undefined;
+    }
+  })();
+
+  return (
+    <SafeAreaView
+      edges={['bottom']}
+      style={[styles.safeArea, { backgroundColor: tokens.bg }]}
+    >
+      {/* Unified SubScreenHeader with 48x48 safeGoBack -> ProfileHome */}
+      <SubScreenHeader
+        title={t('membersTitle')}
+        subtitle={group?.name}
+        navigation={navigation}
+        fallbackRoute="ProfileHome"
+        showDivider
+      />
+
+      {/* Full-Height Non-Cramped Virtualized FlatList */}
+      <FlatList
+        data={members}
+        keyExtractor={(item) => item.id || item.userId}
+        renderItem={renderMemberItem}
+        ListHeaderComponent={listHeader}
+        ItemSeparatorComponent={() => <View style={styles.itemSeparator} />}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[
+          styles.listContent,
+          {
+            paddingLeft: Math.max(insets.left, horizontalPadding),
+            paddingRight: Math.max(insets.right, horizontalPadding),
+            paddingBottom: bottomChrome.scrollContentPaddingBottom,
+          },
+          !isCompact && {
+            maxWidth: formMaxWidth + horizontalPadding * 2,
+            width: '100%',
+            alignSelf: 'center',
+          },
+        ]}
+        ListEmptyComponent={
+          loading ? (
+            <CardListSkeleton
+              count={3}
+              variant="card"
+              showAvatar
+              showAction={false}
+              style={styles.skeletonContainer}
+            />
+          ) : (
+            <View
+              style={[
+                styles.emptyCard,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+              ]}
+            >
+              <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary }]}>
+                {t('noMembersFound')}
+              </Text>
+            </View>
+          )
+        }
+      />
+
+      {/* Single Unified AccessibleDialog (Bottom Sheet on mobile, centered modal on tablet/desktop) */}
+      <AccessibleDialog
+        visible={activeDialog !== 'none'}
+        onDismiss={closeDialog}
+        dismissable={!actionLoading}
+        title={dialogTitle}
+        subtitle={dialogSubtitle}
+        variant="auto"
+        actions={dialogActions}
+      >
+        {activeDialog === 'memberActions' && selectedMember ? (
+          <View style={styles.sheetActionsList}>
+            <Pressable
+              onPress={() => {
+                feedbackService.selection();
+                setActiveDialog('confirmTransfer');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={t('transferAdminBtn')}
+              style={({ pressed }) => [
+                styles.sheetActionRow,
+                {
+                  backgroundColor: tokens.surfaceCard,
+                  borderColor: tokens.borderSubtle,
+                },
+                pressed && styles.pressedOpacity,
+              ]}
+            >
+              <View
+                style={[
+                  styles.sheetActionIcon,
+                  { backgroundColor: tokens.adminGoldBg },
+                ]}
+                importantForAccessibility="no-hide-descendants"
+              >
+                <MaterialCommunityIcons
+                  name="crown-outline"
+                  size={22}
+                  color={tokens.adminGoldText}
+                />
+              </View>
+              <Text style={[TYPOGRAPHY.subtitle, styles.sheetActionLabel, { color: tokens.text }]}>
+                {t('transferAdminBtn')}
+              </Text>
+              <MaterialCommunityIcons
+                name="chevron-right"
+                size={22}
+                color={tokens.textSecondary}
+                importantForAccessibility="no"
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                feedbackService.selection();
+                setActiveDialog('confirmRemove');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={t('removeMemberTitle')}
+              style={({ pressed }) => [
+                styles.sheetActionRow,
+                {
+                  backgroundColor: tokens.errorSoft,
+                  borderColor: tokens.error,
+                },
+                pressed && styles.pressedOpacity,
+              ]}
+            >
+              <View
+                style={[
+                  styles.sheetActionIcon,
+                  { backgroundColor: tokens.error },
+                ]}
+                importantForAccessibility="no-hide-descendants"
+              >
+                <MaterialCommunityIcons
+                  name="account-remove-outline"
+                  size={22}
+                  color={tokens.onError}
+                />
+              </View>
+              <Text
+                style={[
+                  TYPOGRAPHY.subtitle,
+                  styles.sheetActionLabel,
+                  { color: tokens.error },
+                ]}
+              >
+                {t('removeMemberTitle')}
+              </Text>
+              <MaterialCommunityIcons
+                name="chevron-right"
+                size={22}
+                color={tokens.error}
+                importantForAccessibility="no"
+              />
+            </Pressable>
+          </View>
+        ) : activeDialog === 'confirmTransfer' ? (
+          <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary }]}>
+            {t('transferAdminMsg', { name: selectedMemberName })}
+          </Text>
+        ) : activeDialog === 'confirmRemove' ? (
+          <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary }]}>
+            {t('removeMemberConfirm', { name: selectedMemberName })}
+          </Text>
+        ) : activeDialog === 'confirmRegenerate' ? (
+          <Text style={[TYPOGRAPHY.body, { color: tokens.textSecondary }]}>
+            {t('regenerateCodeConfirmBody')}
+          </Text>
+        ) : null}
+      </AccessibleDialog>
+
+      {/* High-Contrast Snackbar */}
       <Snackbar
-        visible={snackbarVisible || Boolean(groupError)}
+        visible={isSnackbarOpen && Boolean(activeSnackbarText)}
         onDismiss={() => {
           setSnackbarVisible(false);
           setSnackbarMessage(null);
+          clearGroupError();
         }}
         duration={3500}
-        wrapperStyle={{ bottom: Math.max(insets.bottom, 16), zIndex: 99999 }}
-        style={{
-          backgroundColor: isDark ? 'rgba(30, 41, 59, 0.98)' : 'rgba(15, 23, 42, 0.96)',
-          borderRadius: 18,
-          shadowColor: '#000',
-          shadowOffset: { width: 0, height: 4 },
-          shadowOpacity: 0.3,
-          shadowRadius: 8,
-          elevation: 10,
+        accessibilityLiveRegion="polite"
+        wrapperStyle={styles.snackbarWrapper}
+        style={[
+          styles.snackbar,
+          {
+            backgroundColor: tokens.snackbarBg,
+            maxWidth: formMaxWidth,
+          },
+        ]}
+        theme={{
+          colors: {
+            inverseSurface: tokens.snackbarBg,
+            inverseOnSurface: tokens.snackbarText,
+            inversePrimary: tokens.primary,
+          },
         }}
       >
-        {snackbarMessage || groupError || ''}
+        <Text
+          style={[TYPOGRAPHY.body, { color: tokens.snackbarText }]}
+          accessibilityLiveRegion="polite"
+        >
+          {activeSnackbarText}
+        </Text>
       </Snackbar>
-    </View>
+    </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
+  safeArea: {
     flex: 1,
-  },
-  contentWrapper: {
-    flex: 1,
-    width: '100%',
-    maxWidth: 600,
-    alignSelf: 'center',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  headerTitle: {
-    fontWeight: '800',
-  },
-  infoBanner: {
-    margin: 16,
-    marginBottom: 0,
-    padding: 14,
-    borderRadius: 18,
-    borderWidth: 1,
-  },
-  listHeader: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 6,
-  },
-  listSubtitle: {
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.6,
-    fontSize: 11,
   },
   listContent: {
-    paddingHorizontal: 16,
-    paddingBottom: 24,
-    paddingTop: 4,
+    paddingTop: SPACING.lg,
+  },
+  listHeaderWrapper: {
+    gap: SPACING.lg,
+    marginBottom: SPACING.md,
+  },
+  infoBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: SPACING.md,
+    padding: SPACING.lg,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+  },
+  bannerIcon: {
+    marginTop: 2,
+    flexShrink: 0,
+  },
+  bannerText: {
+    flex: 1,
+  },
+  inviteCard: {
+    padding: SPACING.xl,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    gap: SPACING.md,
+  },
+  inviteHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: SPACING.md,
+  },
+  inviteIconBox: {
+    width: 44,
+    height: 44,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  inviteTitleBlock: {
+    flex: 1,
+    gap: 2,
+  },
+  codeDisplayBox: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    paddingVertical: SPACING.lg,
+    paddingHorizontal: SPACING.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inviteCodeText: {
+    letterSpacing: 3,
+    textAlign: 'center',
+  },
+  primaryShareButton: {
+    borderRadius: RADII.md,
+  },
+  copyActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: SPACING.sm,
+  },
+  secondaryActionButton: {
+    flex: 1,
+    minWidth: 140,
+    borderRadius: RADII.md,
+  },
+  regenerateButton: {
+    borderRadius: RADII.md,
+    alignSelf: 'center',
+  },
+  touchButtonContent: {
+    minHeight: SPACING.touchMin,
+  },
+  boldButtonLabel: {
+    fontWeight: '700',
+  },
+  sectionHeaderRow: {
+    paddingTop: SPACING.xs,
+    paddingHorizontal: SPACING.xs,
+  },
+  sectionTitle: {
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+  itemSeparator: {
+    height: SPACING.md,
   },
   memberCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderRadius: 22,
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderWidth: 1.2,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.08,
-    shadowRadius: 10,
+    gap: SPACING.md,
+    borderRadius: RADII.lg,
+    paddingVertical: SPACING.md,
+    paddingHorizontal: SPACING.lg,
+    borderWidth: 1,
+    minHeight: 72,
   },
   memberLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     flex: 1,
+    minWidth: 0,
+    gap: SPACING.md,
   },
   memberInfo: {
-    marginLeft: 12,
     flex: 1,
+    minWidth: 0,
   },
   nameRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
+    gap: SPACING.sm,
   },
   memberName: {
-    fontWeight: '800',
+    flexShrink: 1,
   },
-  selfBadge: {
-    marginLeft: 6,
-    fontWeight: '800',
+  selfPill: {
+    paddingHorizontal: SPACING.sm,
+    paddingVertical: 2,
+    borderRadius: RADII.pill,
+  },
+  memberEmail: {
+    marginTop: 2,
   },
   memberRight: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 0,
   },
   adminBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(255, 214, 10, 0.2)',
-    borderRadius: 14,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    gap: SPACING.xs,
+    borderRadius: RADII.pill,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.xs,
+  },
+  moreButton: {
+    width: SPACING.touchMin,
+    height: SPACING.touchMin,
+    borderRadius: RADII.pill,
     borderWidth: 1,
-    borderColor: '#FFD60A',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  adminText: {
-    color: '#B45309',
-    fontWeight: '800',
-    fontSize: 11,
+  skeletonContainer: {
+    marginTop: SPACING.sm,
   },
-  adminActionsRow: {
-    flexDirection: 'row',
+  emptyCard: {
+    padding: SPACING.xxl,
+    borderRadius: RADII.lg,
+    borderWidth: 1,
     alignItems: 'center',
   },
-  actionPillBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 14,
-    borderWidth: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  sheetActionsList: {
+    gap: SPACING.md,
+    paddingTop: SPACING.xs,
   },
-  inviteSection: {
-    padding: 20,
-    borderTopLeftRadius: 28,
-    borderTopRightRadius: 28,
-    borderTopWidth: 1,
-  },
-  codeContainer: {
+  sheetActionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    borderRadius: 20,
-    paddingLeft: 16,
-    paddingRight: 8,
-    paddingVertical: 10,
-    marginBottom: 12,
-    borderWidth: 1.5,
-  },
-  inviteCode: {
-    fontWeight: '900',
-    letterSpacing: 4,
-  },
-  dialog: {
-    borderRadius: 26,
+    gap: SPACING.md,
+    minHeight: 60,
+    paddingVertical: SPACING.md,
+    paddingHorizontal: SPACING.lg,
+    borderRadius: RADII.md,
     borderWidth: 1,
+  },
+  sheetActionIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: RADII.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  sheetActionLabel: {
+    flex: 1,
+  },
+  pressedOpacity: {
+    opacity: 0.72,
+  },
+  dialogButton: {
+    borderRadius: RADII.md,
+  },
+  snackbarWrapper: {
+    bottom: SPACING.sm,
+    left: 0,
+    right: 0,
+    zIndex: 9999,
+    alignItems: 'center',
+    paddingHorizontal: SPACING.md,
+  },
+  snackbar: {
+    borderRadius: RADII.md,
+    width: '100%',
+    alignSelf: 'center',
   },
 });
 
